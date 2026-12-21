@@ -1,0 +1,11 @@
+mt-daapd-0.2.4.2.tar.gz
+out/
+*.o
+*.Po
+.deps/
+config.log
+config.status
+Makefile
+config.h
+stamp-h1
+.DS_Store

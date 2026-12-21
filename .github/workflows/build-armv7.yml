@@ -1,0 +1,67 @@
+name: Build patched mt-daapd (ARMv7 static musl)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-armv7:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (arm)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - name: Build static ARMv7 mt-daapd in Alpine arm32v7
+        run: |
+          mkdir -p out
+          docker run --rm --platform linux/arm/v7 \
+            -v "$PWD:/work" -w /work \
+            arm32v7/alpine:3.19 \
+            sh -euo pipefail -c '
+              apk add --no-cache build-base curl tar gzip file zlib-dev zlib-static gdbm-dev gdbm-static linux-headers
+
+              # Build static libid3tag 0.15.1b
+              mkdir -p /tmp/build-deps && cd /tmp/build-deps
+              curl -fSL "https://deb.debian.org/debian/pool/main/libi/libid3tag/libid3tag_0.15.1b.orig.tar.gz" -o libid3tag.tar.gz
+              tar -xzf libid3tag.tar.gz
+              cd libid3tag-0.15.1b
+              ./configure --prefix=/usr/local --enable-static --disable-shared \
+                --build=armv7l-unknown-linux-gnueabihf --host=armv7l-unknown-linux-gnueabihf \
+                CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -fcommon"
+              make -j"$(nproc)"
+              make install
+
+              # Build patched mt-daapd 0.2.4.2 (static, no mDNS, 64-bit off_t via musl)
+              cd /work/mt-daapd-0.2.4.2
+              ./configure \
+                --build=armv7l-unknown-linux-gnueabihf \
+                --host=armv7l-unknown-linux-gnueabihf \
+                --disable-mdns \
+                --with-id3tag=/usr/local \
+                CPPFLAGS="-I/usr/local/include -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE" \
+                CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -fcommon -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -Wno-error" \
+                LDFLAGS="-L/usr/local/lib -static"
+
+              make -C src -j"$(nproc)" \
+                LDFLAGS="-L/usr/local/lib -static" \
+                LIBS="-lgdbm -lid3tag -lz -lpthread"
+
+              strip src/mt-daapd
+              file src/mt-daapd
+              ls -lh src/mt-daapd
+              ./src/mt-daapd -h || true
+              cp src/mt-daapd /work/out/mt-daapd
+            '
+
+      - name: Upload ARMv7 static binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt-daapd-armv7-static
+          path: out/mt-daapd
+          retention-days: 30
