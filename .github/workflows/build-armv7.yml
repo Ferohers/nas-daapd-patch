@@ -24,10 +24,20 @@ jobs:
             -v "$PWD:/work" -w /work \
             arm32v7/alpine:3.19 \
             sh -euo pipefail -c '
-              apk add --no-cache build-base curl tar gzip file zlib-dev zlib-static gdbm-dev gdbm-static linux-headers
+              apk add --no-cache build-base curl tar gzip file zlib-dev zlib-static linux-headers
+
+              mkdir -p /tmp/build-deps && cd /tmp/build-deps
+
+              # Build static gdbm 1.23
+              curl -fSL "https://ftp.gnu.org/gnu/gdbm/gdbm-1.23.tar.gz" -o gdbm.tar.gz
+              tar -xzf gdbm.tar.gz
+              cd gdbm-1.23
+              ./configure --prefix=/usr/local --enable-static --disable-shared --disable-nls --without-readline \
+                CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
+              make -j"$(nproc)" -C src install-libLTLIBRARIES install-includeHEADERS
 
               # Build static libid3tag 0.15.1b
-              mkdir -p /tmp/build-deps && cd /tmp/build-deps
+              cd /tmp/build-deps
               curl -fSL "https://deb.debian.org/debian/pool/main/libi/libid3tag/libid3tag_0.15.1b.orig.tar.gz" -o libid3tag.tar.gz
               tar -xzf libid3tag.tar.gz
               cd libid3tag-0.15.1b
@@ -43,6 +53,8 @@ jobs:
                 --build=armv7l-unknown-linux-gnueabihf \
                 --host=armv7l-unknown-linux-gnueabihf \
                 --disable-mdns \
+                --with-gdbm-includes=/usr/local/include \
+                --with-gdbm-libs=/usr/local/lib \
                 --with-id3tag=/usr/local \
                 CPPFLAGS="-I/usr/local/include -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE" \
                 CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -fcommon -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -Wno-error" \
