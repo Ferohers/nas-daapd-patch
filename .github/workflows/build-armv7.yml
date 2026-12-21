@@ -34,7 +34,10 @@ jobs:
               cd gdbm-1.23
               ./configure --prefix=/usr/local --enable-static --disable-shared --disable-nls --without-readline \
                 CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
-              make -j"$(nproc)" -C src install-libLTLIBRARIES install-includeHEADERS
+              make -j"$(nproc)" -C src libgdbm.la
+              make -C src install-libLTLIBRARIES
+              mkdir -p /usr/local/include
+              cp src/gdbm.h /usr/local/include/gdbm.h
 
               # Build static libid3tag 0.15.1b
               cd /tmp/build-deps
