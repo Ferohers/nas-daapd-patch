@@ -913,6 +913,7 @@ int scan_get_aactags(char *file, MP3FILE *pmp3) {
 
 		pmp3->genre=strdup(scan_winamp_genre[genre]);
 	    } else if (!memcmp(current_atom, "aART", 4)) {
+		if (pmp3->orchestra) free(pmp3->orchestra);
 		pmp3->orchestra = strdup((char*)&current_data[16]);
 	    } else if (!memcmp(current_atom, "cpil", 4)) {
 		pmp3->compilation = current_data[16];

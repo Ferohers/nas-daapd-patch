@@ -61,7 +61,8 @@ jobs:
                 --with-id3tag=/usr/local \
                 CPPFLAGS="-I/usr/local/include -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE" \
                 CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -fcommon -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -Wno-error" \
-                LDFLAGS="-L/usr/local/lib -static"
+                LDFLAGS="-L/usr/local/lib -static" \
+                LIBS="-lz -lpthread"
 
               make -C src -j"$(nproc)" \
                 LDFLAGS="-L/usr/local/lib -static" \

@@ -158,7 +158,7 @@ int copyfile(int fromfd, int tofd) {
 }
 
 off_t copyfile_len(int fromfd, int tofd, off_t maxbytes) {
-    char buf[32768];
+    char buf[16384];
     off_t remaining = maxbytes;
     off_t totalbytes = 0;
 
