@@ -17,38 +17,47 @@ jobs:
         with:
           platforms: arm
 
+      - name: Cache static ARMv7 deps (gdbm + libid3tag)
+        uses: actions/cache@v4
+        with:
+          path: deps-armv7
+          key: armv7-deps-gdbm1.23-libid3tag0.15.1b-v1
+
       - name: Build static ARMv7 mt-daapd in Alpine arm32v7
         run: |
-          mkdir -p out
+          mkdir -p out deps-armv7
           docker run --rm --platform linux/arm/v7 \
             -v "$PWD:/work" -w /work \
             arm32v7/alpine:3.19 \
             sh -euo pipefail -c '
               apk add --no-cache build-base curl tar gzip file zlib-dev zlib-static linux-headers
 
-              mkdir -p /tmp/build-deps && cd /tmp/build-deps
+              PREFIX=/work/deps-armv7
 
-              # Build static gdbm 1.23
-              curl -fSL "https://ftp.gnu.org/gnu/gdbm/gdbm-1.23.tar.gz" -o gdbm.tar.gz
-              tar -xzf gdbm.tar.gz
-              cd gdbm-1.23
-              ./configure --prefix=/usr/local --enable-static --disable-shared --disable-nls --without-readline \
-                CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
-              make -j"$(nproc)" -C src libgdbm.la
-              make -C src install-libLTLIBRARIES
-              mkdir -p /usr/local/include
-              cp src/gdbm.h /usr/local/include/gdbm.h
+              if [ ! -f "$PREFIX/lib/libgdbm.a" ] || [ ! -f "$PREFIX/include/gdbm.h" ]; then
+                mkdir -p /tmp/build-deps && cd /tmp/build-deps
+                curl -fSL "https://ftp.gnu.org/gnu/gdbm/gdbm-1.23.tar.gz" -o gdbm.tar.gz
+                tar -xzf gdbm.tar.gz
+                cd gdbm-1.23
+                ./configure --prefix="$PREFIX" --enable-static --disable-shared --disable-nls --without-readline \
+                  CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
+                make -j"$(nproc)" -C src libgdbm.la
+                make -C src install-libLTLIBRARIES
+                mkdir -p "$PREFIX/include"
+                cp src/gdbm.h "$PREFIX/include/gdbm.h"
+              fi
 
-              # Build static libid3tag 0.15.1b
-              cd /tmp/build-deps
-              curl -fSL "https://deb.debian.org/debian/pool/main/libi/libid3tag/libid3tag_0.15.1b.orig.tar.gz" -o libid3tag.tar.gz
-              tar -xzf libid3tag.tar.gz
-              cd libid3tag-0.15.1b
-              ./configure --prefix=/usr/local --enable-static --disable-shared \
-                --build=armv7l-unknown-linux-gnueabihf --host=armv7l-unknown-linux-gnueabihf \
-                CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -fcommon"
-              make -j"$(nproc)"
-              make install
+              if [ ! -f "$PREFIX/lib/libid3tag.a" ] || [ ! -f "$PREFIX/include/id3tag.h" ]; then
+                mkdir -p /tmp/build-deps && cd /tmp/build-deps
+                curl -fSL "https://deb.debian.org/debian/pool/main/libi/libid3tag/libid3tag_0.15.1b.orig.tar.gz" -o libid3tag.tar.gz
+                tar -xzf libid3tag.tar.gz
+                cd libid3tag-0.15.1b
+                ./configure --prefix="$PREFIX" --enable-static --disable-shared \
+                  --build=armv7l-unknown-linux-gnueabihf --host=armv7l-unknown-linux-gnueabihf \
+                  CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -fcommon"
+                make -j"$(nproc)"
+                make install
+              fi
 
               # Build patched mt-daapd 0.2.4.2 (static, no mDNS, 64-bit off_t via musl)
               cd /work/mt-daapd-0.2.4.2
@@ -56,16 +65,16 @@ jobs:
                 --build=armv7l-unknown-linux-gnueabihf \
                 --host=armv7l-unknown-linux-gnueabihf \
                 --disable-mdns \
-                --with-gdbm-includes=/usr/local/include \
-                --with-gdbm-libs=/usr/local/lib \
-                --with-id3tag=/usr/local \
-                CPPFLAGS="-I/usr/local/include -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE" \
-                CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -fcommon -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -Wno-error" \
-                LDFLAGS="-L/usr/local/lib -static" \
+                --with-gdbm-includes="$PREFIX/include" \
+                --with-gdbm-libs="$PREFIX/lib" \
+                --with-id3tag="$PREFIX" \
+                CPPFLAGS="-I$PREFIX/include -DWITHOUT_MDNS -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE" \
+                CFLAGS="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -fcommon -DWITHOUT_MDNS -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -Wno-error" \
+                LDFLAGS="-L$PREFIX/lib -static" \
                 LIBS="-lz -lpthread"
 
               make -C src -j"$(nproc)" \
-                LDFLAGS="-L/usr/local/lib -static" \
+                LDFLAGS="-L$PREFIX/lib -static" \
                 LIBS="-lgdbm -lid3tag -lz -lpthread"
 
               strip src/mt-daapd
