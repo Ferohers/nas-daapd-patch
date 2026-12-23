@@ -87,8 +87,9 @@ chmod 755 "${MTDAAPD_BIN}.new"
 mv -f "${MTDAAPD_BIN}.new" "$MTDAAPD_BIN"
 echo "Installed patched $MTDAAPD_BIN"
 
-# 5. Remove old songs.gdb so patched gdbm + playlist scanner rebuilds cleanly
-rm -f "$SONGS_GDB"
+# 5. Ensure /lacie/var/mt-daapd exists, remove old songs.gdb & any stray share songs.gdb
+mkdir -p "$(dirname "$SONGS_GDB")"
+rm -f "$SONGS_GDB" /media/internal_*/shares/*/data/songs.gdb 2>/dev/null || true
 
 # 6. Patch Unicorn Bonjour iTunes module to persist Database ID in daap.service
 PYTHON_BIN="python2.7"
@@ -119,23 +120,33 @@ else:
     print("Already patched: " + p)
 PYEOF
 
-# 7. Patch Unicorn multimedia iTunes module to persist process_m3u 1
+# 7. Patch Unicorn multimedia iTunes module to persist process_m3u 1 and keep db_folder across force_rescan
 "$PYTHON_BIN" - << 'PYEOF'
 p = "/usr/lib/python2.7/site-packages/unicorn/multimedia/itunes.py"
 with open(p, "r") as f:
     s = f.read()
 
+changed = False
 old_line = "'process_m3u':      0,"
 new_line = "'process_m3u':      1,"
 if old_line in s:
     s = s.replace(old_line, new_line, 1)
+    changed = True
+elif new_line not in s:
+    raise RuntimeError("process_m3u line not found in multimedia/itunes.py")
+
+old_rescan = "    try:\n        shutil.rmtree(module.db_folder)\n    except:\n        pass"
+new_rescan = "    try:\n        shutil.rmtree(module.db_folder)\n    except:\n        pass\n    try:\n        if module.db_folder and not os.path.isdir(module.db_folder):\n            os.makedirs(module.db_folder)\n    except:\n        pass"
+if "os.makedirs(module.db_folder)" not in s and old_rescan in s:
+    s = s.replace(old_rescan, new_rescan, 1)
+    changed = True
+
+if changed:
     with open(p, "w") as f:
         f.write(s)
     print("Patched " + p)
-elif new_line in s:
-    print("Already patched: " + p)
 else:
-    raise RuntimeError("process_m3u line not found in multimedia/itunes.py")
+    print("Already patched: " + p)
 PYEOF
 
 "$PYTHON_BIN" -m py_compile "$BONJOUR_ITUNES_PY" "$MEDIA_ITUNES_PY"

@@ -382,9 +382,15 @@ int config_read(char *file) {
         }
     }
 
-    realpath(config.dbdir,path_buffer);
-    free(config.dbdir);
-    config.dbdir=strdup(path_buffer);
+    if(config.dbdir) {
+        if(!config_existdir(config.dbdir)) {
+            config_makedir(config.dbdir);
+        }
+        if(realpath(config.dbdir, path_buffer) != NULL) {
+            free(config.dbdir);
+            config.dbdir = strdup(path_buffer);
+        }
+    }
 
     /* check to see if all required elements are satisfied */
     pce=config_elements;
