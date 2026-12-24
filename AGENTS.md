@@ -72,8 +72,18 @@ end-to-end (full 8 MB streamed) with **no Mac relay**. Cross-session *replay* of
 round 2 fails (phone rejects, loops empty POSTs) — construction is the fix, not replay.
 NAS install: `apply_patch.sh <binary> <hsgid>` also writes
 `/etc/avahi/services/home-sharing.service`; `revert_patch.sh` removes/restores it.
+No wildcard group exists (verified by variant matrix: random subtype invisible
+twice; real subtype + random `hG` lists **and plays**; random subtype + real
+`hG` invisible; no-subtype/no-`hG` invisible — iOS browses only its own
+subtype, `hG` TXT is not consulted for listing/playback). Multiple accounts:
+pass a comma-separated UUID list; one service file per group is written and
+each phone picks up its own. Avahi subtype format
+`_<uuid>._sub._home-sharing._tcp` is correct per Avahi's own example.service.
+Deep prior-art search: see `research-home-sharing.md` §6.
 Reboot persistence of that file is untested. `out/mt-daapd.new` = zig-built lab binary
 candidate; the GitHub Actions binary (existing workflow) is the proven-on-NAS build.
+Prior-art survey (OwnTone stance, AirPlay receiver fixed-reply pattern, iOS DAAP
+clients, group-UUID handling): see `research-home-sharing.md`.
 
 ## Working state / files
 - Daemon source: `mt-daapd-0.2.4.2/src/{webserver.c,webserver.h,main.c}` (bypass handler,

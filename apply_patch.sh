@@ -6,9 +6,13 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 NEW_BIN="${1:-$SCRIPT_DIR/mt-daapd}"
-# Optional: Home Sharing group id (UUID) advertisers the library to iPhone Music.
-# Pass as $2 or HS_GROUP_ID env; empty skips the Home Sharing advertisement.
+# Optional: Home Sharing group id (UUID) advertises the library to iPhone Music.
+# Pass as $2 or HS_GROUP_ID env; empty skips the per-account Avahi advertisement.
 HS_GROUP_ID="${HS_GROUP_ID:-${2:-}}"
+# Optional: set HS_WILDCARD=1 to install the wildcard mDNS responder instead of
+# per-account Avahi home-sharing*.service files (no per-account UUID required).
+HS_WILDCARD="${HS_WILDCARD:-0}"
+HS_LAN_IP="${HS_LAN_IP:-}"
 
 BACKUP_DIR="/root/daapd_backup_orig"
 MTDAAPD_BIN="/usr/sbin/mt-daapd"
@@ -18,6 +22,55 @@ DAAP_SERVICE="/etc/avahi/services/daap.service"
 HS_SERVICE="/etc/avahi/services/home-sharing.service"
 MTDAAPD_CONF="/etc/mt-daapd.conf"
 SONGS_GDB="/lacie/var/mt-daapd/songs.gdb"
+WILDCARD_DIR="/usr/local/lib/daapd-wildcard"
+WILDCARD_DST="$WILDCARD_DIR/wildcard-mdns.py"
+WILDCARD_RUN="$WILDCARD_DIR/run-wildcard.sh"
+WILDCARD_CONF="/etc/wildcard-mdns.conf"
+WILDCARD_PID="/var/run/wildcard-mdns.pid"
+WILDCARD_LOG="/var/log/wildcard-mdns.log"
+WILDCARD_INITNG="/etc/initng/wildcard-mdns.i"
+DEFAULT_RUNLEVEL="/etc/initng/runlevel/default.runlevel"
+WILDCARD_SRC=""
+
+if [ "$HS_WILDCARD" = "1" ]; then
+    if [ -f "$SCRIPT_DIR/wildcard-mdns.py" ]; then
+        WILDCARD_SRC="$SCRIPT_DIR/wildcard-mdns.py"
+    elif [ -f "$SCRIPT_DIR/tests/wildcard-mdns.py" ]; then
+        WILDCARD_SRC="$SCRIPT_DIR/tests/wildcard-mdns.py"
+    else
+        echo "ERROR: HS_WILDCARD=1 set, but wildcard-mdns.py not found next to $0" >&2
+        exit 1
+    fi
+fi
+
+stop_wildcard() {
+    if command -v ngc >/dev/null 2>&1; then
+        ngc -d wildcard-mdns 2>/dev/null || true
+        ngc -z wildcard-mdns 2>/dev/null || true
+    fi
+    if [ -f "$DEFAULT_RUNLEVEL" ] && grep -qx "wildcard-mdns" "$DEFAULT_RUNLEVEL"; then
+        grep -vx "wildcard-mdns" "$DEFAULT_RUNLEVEL" > "${DEFAULT_RUNLEVEL}.tmp" && mv -f "${DEFAULT_RUNLEVEL}.tmp" "$DEFAULT_RUNLEVEL"
+    fi
+    rm -f "$WILDCARD_INITNG"
+    if [ -f "$WILDCARD_PID" ]; then
+        WPID="$(cat "$WILDCARD_PID" 2>/dev/null || true)"
+        if [ -n "$WPID" ] && kill -0 "$WPID" 2>/dev/null; then
+            kill "$WPID" 2>/dev/null || true
+            sleep 1
+            kill -9 "$WPID" 2>/dev/null || true
+        fi
+        rm -f "$WILDCARD_PID"
+    fi
+    for cmdf in /proc/[0-9]*/cmdline; do
+        [ -r "$cmdf" ] || continue
+        if tr '\0' ' ' < "$cmdf" 2>/dev/null | grep -q "[p]ython.*wildcard-mdns\.py"; then
+            WPID="$(echo "$cmdf" | cut -d/ -f3)"
+            if [ -n "$WPID" ] && [ "$WPID" != "$$" ]; then
+                kill "$WPID" 2>/dev/null || true
+            fi
+        fi
+    done
+}
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "Please run as root (e.g. sudo sh $0)" >&2
@@ -58,9 +111,12 @@ if [ ! -e "$BACKUP_DIR/daap.service" ]; then
         cp -p "$DAAP_SERVICE" "$BACKUP_DIR/daap.service"
     fi
 fi
-if [ -e "$HS_SERVICE" ] && [ ! -e "$BACKUP_DIR/home-sharing.service" ]; then
-    cp -p "$HS_SERVICE" "$BACKUP_DIR/home-sharing.service"
-fi
+for hs_f in /etc/avahi/services/home-sharing.service /etc/avahi/services/home-sharing-*.service; do
+    if [ -e "$hs_f" ]; then
+        hs_base="$(basename "$hs_f")"
+        [ -e "$BACKUP_DIR/$hs_base" ] || cp -p "$hs_f" "$BACKUP_DIR/$hs_base"
+    fi
+done
 if [ -e "$SONGS_GDB" ] && [ ! -e "$BACKUP_DIR/songs.gdb" ]; then
     cp -p "$SONGS_GDB" "$BACKUP_DIR/songs.gdb"
 fi
@@ -194,25 +250,70 @@ else:
 PYEOF
 
 # 8b. Home Sharing advertisement (iPhone Music picker lists only _home-sharing services)
-if [ -n "$HS_GROUP_ID" ]; then
-    HS_GROUP_ID="$HS_GROUP_ID" "$PYTHON_BIN" - << 'PYEOF'
+if [ "$HS_WILDCARD" = "1" ]; then
+    echo "Installing wildcard mDNS responder mode (HS_WILDCARD=1)..."
+    stop_wildcard
+    rm -f "$HS_SERVICE" /etc/avahi/services/home-sharing-*.service
+
+    mkdir -p "$WILDCARD_DIR"
+    cp "$WILDCARD_SRC" "${WILDCARD_DST}.new"
+    chmod 755 "${WILDCARD_DST}.new"
+    "$PYTHON_BIN" -c 'import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)' "${WILDCARD_DST}.new"
+    rm -f "${WILDCARD_DST}.newc" "${WILDCARD_DST}.newo"
+    mv -f "${WILDCARD_DST}.new" "$WILDCARD_DST"
+
+    HS_GROUP_ID="$HS_GROUP_ID" HS_LAN_IP="$HS_LAN_IP" WILDCARD_CONF="$WILDCARD_CONF" "$PYTHON_BIN" - << 'PYEOF'
 import os, re, socket, uuid
-from xml.sax.saxutils import escape
-group = os.environ["HS_GROUP_ID"].strip()
-assert re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", group), "bad Home Sharing group id: %r" % group
-group = str(uuid.UUID(group))
-with open("/etc/avahi/services/daap.service", "r") as f:
+from xml.sax.saxutils import unescape
+
+def detect_lan_ip():
+    override = os.environ.get("HS_LAN_IP", "").strip()
+    if override:
+        socket.inet_aton(override)
+        return override
+    for target in (("224.0.0.251", 5353), ("192.0.2.1", 80)):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(target)
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+                return ip
+        except Exception:
+            pass
+        finally:
+            if s is not None:
+                s.close()
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+            return ip
+    except Exception:
+        pass
+    raise RuntimeError("Could not detect NAS LAN IPv4 address; re-run with HS_LAN_IP=<ip>")
+
+svc_path = "/etc/avahi/services/daap.service"
+if not os.path.exists(svc_path):
+    print("Note: %s not present yet; skipping wildcard-mdns.conf generation (enable iTunes Server in NAS UI, then re-run)." % svc_path)
+    raise SystemExit(0)
+
+with open(svc_path, "r") as f:
     s = f.read()
+
+short_host = socket.gethostname().split(".")[0]
 m_mn = re.search(r"<txt-record>Machine Name=([^<]+)</txt-record>", s)
 m_nm = re.search(r"<name[^>]*>([^<]+)</name>", s)
-name = (m_mn.group(1) if m_mn else (m_nm.group(1) if m_nm else socket.gethostname())).strip()
+raw_name = (m_mn.group(1) if m_mn else (m_nm.group(1) if m_nm else short_host)).strip()
+name = unescape(raw_name, {"&apos;": "'", "&quot;": '"'})
 if "%h" in name:
-    name = name.replace("%h", socket.gethostname().split(".")[0])
+    name = name.replace("%h", short_host)
+
 m_port = re.search(r"<port>([^<]+)</port>", s)
 port = m_port.group(1).strip() if m_port else "3689"
 m_mid = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s)
 assert m_mid, "Machine ID not found in /etc/avahi/services/daap.service"
 mid = m_mid.group(1).strip()
+
 cid_path = "/root/daapd_backup_orig/home-sharing-client-id"
 if os.path.exists(cid_path):
     with open(cid_path, "r") as f:
@@ -221,29 +322,145 @@ else:
     cid = str(uuid.uuid4())
     with open(cid_path, "w") as f:
         f.write(cid + "\n")
-txt = ["txtvers=1", "dmv=131085", "hQ=100", "MID=0x%s%s" % (mid, port),
-       "Version=196621", "iTSh Version=196624", "DvSv=3442", "DvTy=iTunes",
-       "Machine Name=%s" % name, "OSsi=0x186B3", "iCSV=65540", "hG=%s" % group,
-       "Database ID=%s" % mid, "Machine ID=%s" % mid, "hC=%s" % cid]
-records = "\n".join("        <txt-record>%s</txt-record>" % escape(t) for t in txt)
-content = """<?xml version="1.0" standalone='no'?><!DOCTYPE service-group SYSTEM "avahi-service.dtd">
-<service-group>
-    <name>%s</name>
-    <service>
-        <type>_home-sharing._tcp</type>
-        <subtype>_%s._sub._home-sharing._tcp</subtype>
-        <port>%s</port>
-%s
-    </service>
-</service-group>
-""" % (escape(name), group, port, records)
-with open("/etc/avahi/services/home-sharing.service", "w") as f:
-    f.write(content)
-print("Wrote /etc/avahi/services/home-sharing.service for %s (group %s)" % (name, group))
+
+raw_group = os.environ.get("HS_GROUP_ID", "").split(",")[0].strip()
+if raw_group:
+    assert re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", raw_group), "bad Home Sharing group id: %r" % raw_group
+    group = str(uuid.UUID(raw_group))
+else:
+    group = "00000000-0000-0000-0000-000000000000"
+
+lan_ip = detect_lan_ip()
+mdns_host = "%s.local" % short_host
+
+lines = [
+    "# Generated by apply_patch.sh (HS_WILDCARD=1)",
+    "FP_INSTANCE=%s" % name,
+    "FP_HOSTNAME=%s" % mdns_host,
+    "FP_MID=%s" % mid,
+    "FP_DBID=%s" % mid,
+    "FP_CLIENT_ID=%s" % cid,
+    "FP_GROUP=%s" % group,
+    "FP_PORT=%s" % port,
+    "FP_IP=%s" % lan_ip,
+    "FP_RATE_LIMIT=40",
+]
+conf_path = os.environ["WILDCARD_CONF"]
+with open(conf_path, "w") as f:
+    f.write("\n".join(lines) + "\n")
+print("Wrote %s (instance=%s host=%s ip=%s port=%s)" % (conf_path, name, mdns_host, lan_ip, port))
+PYEOF
+
+    rm -f "$WILDCARD_PID"
+    if [ -f "$WILDCARD_CONF" ]; then
+        PYTHON_ABS="$(command -v "$PYTHON_BIN" 2>/dev/null || echo /usr/bin/python2.7)"
+        cat > "$WILDCARD_RUN" <<WCEOF
+#!/bin/sh
+exec $PYTHON_ABS $WILDCARD_DST --config $WILDCARD_CONF >> $WILDCARD_LOG 2>&1
+WCEOF
+        chmod 755 "$WILDCARD_RUN"
+
+        if command -v ngc >/dev/null 2>&1 && [ -d /etc/initng ]; then
+            cat > "$WILDCARD_INITNG" <<WCEOF
+#!/sbin/itype
+# Wildcard DNS-SD responder for iOS Home Sharing discovery
+
+daemon wildcard-mdns {
+	need = virtual/net avahi;
+	exec daemon = $WILDCARD_RUN;
+	respawn;
+}
+WCEOF
+            chmod 644 "$WILDCARD_INITNG"
+            if [ -f "$DEFAULT_RUNLEVEL" ] && ! grep -qx "wildcard-mdns" "$DEFAULT_RUNLEVEL"; then
+                echo "wildcard-mdns" >> "$DEFAULT_RUNLEVEL"
+            fi
+            ngc -z wildcard-mdns 2>/dev/null || true
+            ngc -u wildcard-mdns || true
+            sleep 2
+            if ngc -s 2>/dev/null | grep -q "wildcard-mdns.*DAEMON_RUNNING"; then
+                echo "Wildcard mDNS responder running via InitNG (boot-persistent), log: $WILDCARD_LOG"
+            else
+                echo "WARNING: wildcard-mdns did not reach DAEMON_RUNNING; check $WILDCARD_LOG" >&2
+                tail -n 20 "$WILDCARD_LOG" 2>/dev/null || true
+            fi
+        else
+            nohup "$PYTHON_BIN" "$WILDCARD_DST" --config "$WILDCARD_CONF" >> "$WILDCARD_LOG" 2>&1 < /dev/null &
+            echo $! > "$WILDCARD_PID"
+            sleep 1
+            WPID="$(cat "$WILDCARD_PID" 2>/dev/null || true)"
+            if [ -n "$WPID" ] && kill -0 "$WPID" 2>/dev/null; then
+                echo "Wildcard mDNS responder running (pid $WPID), log: $WILDCARD_LOG"
+            else
+                echo "WARNING: wildcard mDNS responder exited early; check $WILDCARD_LOG" >&2
+                tail -n 20 "$WILDCARD_LOG" 2>/dev/null || true
+            fi
+        fi
+    fi
+elif [ -n "$HS_GROUP_ID" ]; then
+    stop_wildcard
+    HS_GROUP_ID="$HS_GROUP_ID" "$PYTHON_BIN" - << 'PYEOF'
+import os, re, socket, uuid
+from xml.sax.saxutils import escape, unescape
+# Comma-separated list: one advertisement per account group (e.g. yours + your spouse's).
+# For any-account discovery without listing UUIDs, re-run with HS_WILDCARD=1.
+svc_path = "/etc/avahi/services/daap.service"
+if not os.path.exists(svc_path):
+    print("Note: %s not present yet; skipping Home Sharing advertisement." % svc_path)
+    raise SystemExit(0)
+groups = [g.strip() for g in os.environ["HS_GROUP_ID"].split(",") if g.strip()]
+assert groups, "no Home Sharing group id given"
+for idx, raw_group in enumerate(groups):
+    assert re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", raw_group), "bad Home Sharing group id: %r" % raw_group
+    group = str(uuid.UUID(raw_group))
+    with open(svc_path, "r") as f:
+        s = f.read()
+    m_mn = re.search(r"<txt-record>Machine Name=([^<]+)</txt-record>", s)
+    m_nm = re.search(r"<name[^>]*>([^<]+)</name>", s)
+    raw_name = (m_mn.group(1) if m_mn else (m_nm.group(1) if m_nm else socket.gethostname())).strip()
+    name = unescape(raw_name, {"&apos;": "'", "&quot;": '"'})
+    if "%h" in name:
+        name = name.replace("%h", socket.gethostname().split(".")[0])
+    m_port = re.search(r"<port>([^<]+)</port>", s)
+    port = m_port.group(1).strip() if m_port else "3689"
+    m_mid = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s)
+    assert m_mid, "Machine ID not found in /etc/avahi/services/daap.service"
+    mid = m_mid.group(1).strip()
+    cid_path = "/root/daapd_backup_orig/home-sharing-client-id"
+    if os.path.exists(cid_path):
+        with open(cid_path, "r") as f:
+            cid = f.read().strip()
+    else:
+        cid = str(uuid.uuid4())
+        with open(cid_path, "w") as f:
+            f.write(cid + "\n")
+    txt = ["txtvers=1", "dmv=131085", "hQ=100", "MID=0x%s%s" % (mid, port),
+           "Version=196621", "iTSh Version=196624", "DvSv=3442", "DvTy=iTunes",
+           "Machine Name=%s" % name, "OSsi=0x186B3", "iCSV=65540", "hG=%s" % group,
+           "Database ID=%s" % mid, "Machine ID=%s" % mid, "hC=%s" % cid]
+    records = "\n".join("        <txt-record>%s</txt-record>" % escape(t) for t in txt)
+    content = """<?xml version="1.0" standalone='no'?><!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+    <service-group>
+        <name>%s</name>
+        <service>
+            <type>_home-sharing._tcp</type>
+            <subtype>_%s._sub._home-sharing._tcp</subtype>
+            <port>%s</port>
+    %s
+        </service>
+    </service-group>
+    """ % (escape(name), group, port, records)
+    path = "/etc/avahi/services/home-sharing.service" if idx == 0 else "/etc/avahi/services/home-sharing-%d.service" % (idx + 1)
+    with open(path, "w") as f:
+        f.write(content)
+    print("Wrote %s for %s (group %s)" % (path, name, group))
 PYEOF
 else
-    echo "No Home Sharing group id given; skipping _home-sharing advertisement (iPhone Music will not list this library)."
+    stop_wildcard
+    echo "No Home Sharing group id given and HS_WILDCARD!=1; skipping _home-sharing advertisement (iPhone Music will not list this library)."
 fi
+
+avahi-daemon -r 2>/dev/null || true
 
 # 9. Start patched mt-daapd
 if command -v ngc >/dev/null 2>&1; then
@@ -254,7 +471,11 @@ fi
 
 sleep 3
 echo "=== Process check ==="
-ps aux | grep mt-daapd | grep -v grep || true
+ps aux | grep -E "mt-daapd|wildcard-mdns" | grep -v grep || true
 echo "=== Recent mt-daapd.log ==="
 tail -n 20 /var/log/mt-daapd.log || true
+if [ "$HS_WILDCARD" = "1" ] && [ -f "$WILDCARD_LOG" ]; then
+    echo "=== Recent wildcard-mdns.log ==="
+    tail -n 20 "$WILDCARD_LOG" || true
+fi
 echo "Patch applied successfully. Run revert_patch.sh to roll back at any time."

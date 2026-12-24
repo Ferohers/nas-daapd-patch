@@ -260,6 +260,38 @@ and — when a group id is passed as `$2` — writes
 existing `daap.service`, client id `hC` persisted in the backup dir). That
 advertisement is what makes the library appear in the iPhone picker.
 
+**Wildcard mode (any Apple Account, no group UUID needed):** copy
+`tests/wildcard-mdns.py` alongside the installer and pass `HS_WILDCARD=1`.
+This removes per-group Avahi `home-sharing*.service` files (so listings do
+not duplicate), installs `wildcard-mdns.py` to
+`/usr/local/lib/daapd-wildcard/` with config `/etc/wildcard-mdns.conf`, and
+starts it answering any `_*._sub._home-sharing._tcp.local` query with the
+NAS instance (`HS_LAN_IP=<ip>` overrides auto-detected IPv4 if needed):
+
+```sh
+scp out/mt-daapd.new apply_patch.sh revert_patch.sh tests/wildcard-mdns.py altan@192.168.1.35:/tmp/
+ssh -t altan@192.168.1.35 "sudo HS_WILDCARD=1 sh /tmp/apply_patch.sh /tmp/mt-daapd.new"
+```
+
+Reboot persistence of `wildcard-mdns.py` is untested on NAS OS 4.3.19.7; if
+PCloud disappears after a reboot, restart it with the command printed by
+`apply_patch.sh` (or re-run the installer). See `wildcard.md` for findings,
+coexistence notes, and NAS acceptance checks.
+
+**Per-account Avahi mode (fallback):** advertising a random UUID via Avahi is
+invisible in the picker (iOS filters strictly by its own account's group).
+For several phones on different Apple Accounts, omit `HS_WILDCARD=1` and pass
+a comma-separated list — one advertisement is written per group
+(`home-sharing.service`, `home-sharing-2.service`, …), and each phone picks
+up its own:
+
+```sh
+ssh -t altan@192.168.1.35 "sudo sh /tmp/apply_patch.sh /tmp/mt-daapd.new $(cat out/lab/home-sharing-group),<spouse-group-uuid>"
+```
+
+Get each person's UUID from a Mac signed into their account with sharing on
+(`dns-sd -L "<library>" _home-sharing._tcp local.` → `hG=`), once, at install time.
+
 Verify on the NAS/Mac:
 
 ```sh
