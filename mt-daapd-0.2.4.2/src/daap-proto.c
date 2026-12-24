@@ -108,11 +108,20 @@ int gzip_compress(GZIP_STREAM *gz) {
     strm.avail_in = gz->bytes_in;
     strm.next_out = gz->out;
     strm.avail_out = out_size;
-    deflateInit2(&strm,GZIP_COMPRESSION_LEVEL,Z_DEFLATED,24,8,Z_DEFAULT_STRATEGY);
+    if (deflateInit2(&strm,GZIP_COMPRESSION_LEVEL,Z_DEFLATED,31,8,Z_DEFAULT_STRATEGY) != Z_OK) {
+	DPRINTF(E_LOG,L_WS|L_DAAP,"unable to init gzip stream: %s\n",strm.msg ? strm.msg : "unknown");
+	free(gz->out);
+	gz->out = NULL;
+	gz->bytes_out = 0;
+	return -1;
+    }
     while ((status = deflate(&strm,Z_FINISH)) == Z_OK)
 	;
     if (status != Z_STREAM_END) {
 	DPRINTF(E_LOG,L_WS|L_DAAP,"unable to compress data: %s (%d)\n",strm.msg,status);
+	deflateEnd(&strm);
+	free(gz->out);
+	gz->out = NULL;
 	gz->bytes_out = 0;
 	return -1;
     }
@@ -124,16 +133,16 @@ int gzip_compress(GZIP_STREAM *gz) {
 
 int gzip_close(GZIP_STREAM *gz, int fd) {
     int bytes_written = gz->bytes_out;
-    if (r_write(fd,gz->out,gz->bytes_out) != gz->bytes_out) {
+    int ok = (r_write(fd,gz->out,gz->bytes_out) == gz->bytes_out);
+    if (!ok) {
 	DPRINTF(E_LOG,L_WS|L_DAAP,"unable to write gzipped data\n");
-	return -1;
     }
     if (gz->in != NULL)
 	free(gz->in);
     if (gz->out != NULL)
 	free(gz->out);
     free(gz);
-    return bytes_written;
+    return ok ? bytes_written : -1;
 }
 
 

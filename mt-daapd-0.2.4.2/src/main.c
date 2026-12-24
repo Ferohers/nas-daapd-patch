@@ -740,8 +740,11 @@ void daap_handler(WS_CONNINFO *pwsc) {
     if(!streaming) {
         DPRINTF(E_DBG,L_WS,"Satisfying request\n");
 
-        if((config.compress) && ws_testrequestheader(pwsc,"Accept-Encoding","gzip") && root->reported_size >= 1000) {
-          compress=1;
+        if(config.compress && root->reported_size >= 1000) {
+          char *ae = ws_getrequestheader(pwsc,"Accept-Encoding");
+          if(ae && strcasestr(ae,"gzip") && !strcasestr(ae,"gzip;q=0")) {
+            compress=1;
+          }
         }
 
         DPRINTF(E_DBG,L_WS|L_DAAP,"Serializing\n");
@@ -749,20 +752,31 @@ void daap_handler(WS_CONNINFO *pwsc) {
         if (compress) {
           DPRINTF(E_DBG,L_WS|L_DAAP,"Using compression: %s\n", pwsc->uri);
           gz = gzip_alloc();
-          daap_serialize(root,pwsc->fd,gz);
-          gzip_compress(gz);
-          bytes_written = gz->bytes_out;
-          ws_writefd(pwsc,"HTTP/1.1 200 OK\r\n");
-          ws_addresponseheader(pwsc,"Content-Length","%d",bytes_written);
-          ws_addresponseheader(pwsc,"Content-Encoding","gzip");
-          DPRINTF(E_DBG,L_WS,"Emitting headers\n");
-          ws_emitheaders(pwsc);
-          if (gzip_close(gz,pwsc->fd) != bytes_written) {
-            DPRINTF(E_LOG,L_WS|L_DAAP,"Error compressing data\n");
+          if (gz) {
+            daap_serialize(root,pwsc->fd,gz);
+            if (gzip_compress(gz) > 0) {
+              bytes_written = gz->bytes_out;
+              ws_writefd(pwsc,"HTTP/1.1 200 OK\r\n");
+              ws_addresponseheader(pwsc,"Content-Length","%d",bytes_written);
+              ws_addresponseheader(pwsc,"Content-Encoding","gzip");
+              DPRINTF(E_DBG,L_WS,"Emitting headers\n");
+              ws_emitheaders(pwsc);
+              if (gzip_close(gz,pwsc->fd) != bytes_written) {
+                DPRINTF(E_LOG,L_WS|L_DAAP,"Error writing compressed data\n");
+              }
+              DPRINTF(E_DBG,L_WS|L_DAAP,"Compression ratio: %f\n",((double) bytes_written)/(8.0 + root->reported_size));
+            } else {
+              if (gz->in) free(gz->in);
+              if (gz->out) free(gz->out);
+              free(gz);
+              gz = NULL;
+              compress = 0;
+            }
+          } else {
+            compress = 0;
           }
-          DPRINTF(E_DBG,L_WS|L_DAAP,"Compression ratio: %f\n",((double) bytes_written)/(8.0 + root->reported_size))
         }
-        else {
+        if (!compress) {
           bytes_written = root->reported_size + 8;
           ws_addresponseheader(pwsc,"Content-Length","%d",bytes_written);
           ws_writefd(pwsc,"HTTP/1.1 200 OK\r\n");

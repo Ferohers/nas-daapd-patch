@@ -27,7 +27,7 @@
 #include "zlib.h"
 
 #define GZIP_CHUNK 16384
-#define GZIP_COMPRESSION_LEVEL Z_DEFAULT_COMPRESSION
+#define GZIP_COMPRESSION_LEVEL Z_BEST_SPEED
 
 typedef struct gzip_stream_tag {
   int bytes_in;

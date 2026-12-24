@@ -272,7 +272,7 @@ int config_read(char *file) {
     config.rescan_interval=0;
     config.process_m3u=0;
     config.scan_type=0;
-    config.compress=0;
+    config.compress=1;
 
     /* DWB: use alloced space so it can be freed without errors */
     config.extensions=strdup(".mp3,.m4a,.mp4,.m4v,.mov");
