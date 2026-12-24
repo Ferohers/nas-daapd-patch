@@ -148,15 +148,15 @@ You **do not** have to add a poster — if a video has no artwork, the NAS autom
 If you want real posters to appear on the tiles instead:
 
 1. **Quick sidecar image (no tools needed):** save a JPEG or PNG with the **same base name** next to the video (e.g., `Spider-Man.jpg` next to `Spider-Man.mp4`). Supports `.jpg`, `.jpeg`, `.png` (up to 8 MB).
-2. **Helper script (recommended — zero re-encoding):**
+2. **Auto-fetch poster & clean filename online — run on your Mac/PC, NOT on the NAS (zero API key, zero re-encoding):**
    ```bash
-   python3 tools/tag-video.py "Spider-Man.mp4" --poster poster.jpg --type movie
-   python3 tools/tag-video.py "Paradise.S01E01.mp4" --type tv --show "Paradise" --season 1 --episode 1
-   python3 tools/tag-video.py "Vacation.mp4"   # auto-detects type from folder & grabs a frame if ffmpeg is installed
+   python3 tools/tag-video.py "Spider-Man.Brand.New.Day.2026.1080p.mp4" --rename
+   python3 tools/tag-video.py "Paradise 2025.S01E01.Wildcat is Down.mp4" --rename
+   python3 tools/tag-video.py /Volumes/Public/Movies --yes --rename --in-place
    ```
-   - Uses `ffmpeg` (if installed on your Mac) with `-c copy -movflags +faststart` to embed the poster and category tag without re-encoding.
-   - Without `ffmpeg`, it saves the sidecar `<video>.jpg` / `.png` right next to the file.
-   - Add `--in-place` to replace the original file (otherwise it writes `*.tagged.mp4`).
+   - Looks up official titles, years, episode names, and vertical posters online (**TVmaze** for TV shows, **IMDb** suggestion API for movies — no API key needed; optional `--tmdb-key` / `TMDB_API_KEY` supported).
+   - Add `--dry-run` to preview matches first, `--sidecar` to only save `<video>.jpg` without rewriting the video, or `--offline --poster cover.jpg` for home videos.
+   - With `ffmpeg` installed, embeds the poster + category tags via `-c copy -movflags +faststart` (zero quality loss). Without `ffmpeg`, saves the sidecar image right next to the file so the NAS picks it up automatically.
 3. **Or folder-level cover** (for folders holding a single movie/series):
    `cover.jpg`, `folder.jpg`, `Cover.jpg`, `Folder.jpg`, `front.jpg`, `album.jpg`, `cover.png`, `folder.png` (up to 8 MB).
 
