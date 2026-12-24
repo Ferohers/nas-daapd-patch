@@ -210,6 +210,7 @@ PYEOF
 
 # 7. Patch Unicorn multimedia iTunes module to persist process_m3u 1 and keep db_folder across force_rescan
 "$PYTHON_BIN" - << 'PYEOF'
+import re
 p = "/usr/lib/python2.7/site-packages/unicorn/multimedia/itunes.py"
 with open(p, "r") as f:
     s = f.read()
@@ -228,6 +229,20 @@ new_rescan = "    try:\n        shutil.rmtree(module.db_folder)\n    except:\n  
 if "os.makedirs(module.db_folder)" not in s and old_rescan in s:
     s = s.replace(old_rescan, new_rescan, 1)
     changed = True
+
+m_mext = re.search(r"('extensions'\s*:\s*')([^']*)(')", s)
+if m_mext:
+    mexts = [e.strip() for e in m_mext.group(2).split(",") if e.strip()]
+    mlower = set([e.lower() for e in mexts])
+    mext_changed = False
+    for req_ext in (".mp4", ".m4v", ".mov"):
+        if req_ext not in mlower:
+            mexts.append(req_ext)
+            mlower.add(req_ext)
+            mext_changed = True
+    if mext_changed:
+        s = s[:m_mext.start(2)] + ",".join(mexts) + s[m_mext.end(2):]
+        changed = True
 
 if changed:
     with open(p, "w") as f:

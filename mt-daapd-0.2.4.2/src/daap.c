@@ -142,6 +142,12 @@ DAAP_ITEMS taglist[] = {
 	{ 0x07, "asls", "daap.songlongsize" },
 	{ 0x05, "asvc", "daap.songprimaryvideocodec" },
 	{ 0x07, "asai", "daap.songalbumid" },
+	{ 0x03, "ated", "daap.supportsextradata" },
+	{ 0x03, "ased", "daap.songextradata" },
+	{ 0x03, "asac", "daap.songartworkcount" },
+	{ 0x05, "aeCS", "com.apple.itunes.artworkchecksum" },
+	{ 0x03, "mext", "dmap.objectextradata" },
+	{ 0x05, "agac", "daap.groupalbumcount" },
 	{ 0x03, "asgr", "daap.supportsgroups" },
 	{ 0x00, NULL,   NULL }
 };
@@ -322,7 +328,10 @@ typedef enum {
     metaIsHDVideo,
     metaSongLongSize,
     metaSongVideoCodec,
-    metaSongAlbumId
+    metaSongAlbumId,
+    metaSongExtraData,
+    metaSongArtworkCount,
+    metaArtworkChecksum
 } MetaFieldName_t;
 
 // structure mapping meta= tag names to bit numbers
@@ -382,6 +391,9 @@ static MetaDataMap	gSongMetaDataMap[] = {
     { "daap.songlongsize", metaSongLongSize },
     { "daap.songprimaryvideocodec", metaSongVideoCodec },
     { "daap.songalbumid", metaSongAlbumId },
+    { "daap.songextradata", metaSongExtraData },
+    { "daap.songartworkcount", metaSongArtworkCount },
+    { "com.apple.itunes.artworkchecksum", metaArtworkChecksum },
     { 0,			0 }
 };
 
@@ -573,6 +585,18 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 		g = g && daap_add_long(mlit,"asai",
 				       (int)(aid >> 32),
 				       (int)(aid & 0xFFFFFFFFULL));
+	}
+
+	if(wantsMeta(meta, metaSongExtraData) && !song->has_video)
+	    g = g && daap_add_short(mlit,"ased",1);
+
+	if(wantsMeta(meta, metaSongArtworkCount) && !song->has_video)
+	    g = g && daap_add_short(mlit,"asac",1);
+
+	if(wantsMeta(meta, metaArtworkChecksum) && !song->has_video) {
+	    unsigned int csum = (unsigned int)((song->id * 2654435761U) ^ (unsigned int)song->time_modified);
+	    if(!csum) csum = 1;
+	    g = g && daap_add_int(mlit,"aeCS",(int)csum);
 	}
 
 	if(song->orchestra && (wantsMeta(meta, metaSongAlbumArtist)))
@@ -791,7 +815,48 @@ static DAAP_BLOCK *vpl_add_entry(DAAP_BLOCK *mlcl, unsigned int id, const char *
     return g ? mlit : NULL;
 }
 
-DAAP_BLOCK *daap_response_playlists(char *name) {
+static int query_has_kind(const char *query, const char *kind_str) {
+    const char *p = query;
+    size_t klen = strlen(kind_str);
+    while((p = strstr(p, "extended-media-kind")) != NULL) {
+	p += 19; /* strlen("extended-media-kind") */
+	if(*p == ':' || *p == '@') {
+	    p++;
+	    if(strncmp(p, kind_str, klen) == 0) {
+		char after = p[klen];
+		if(after == '\0' || after == '\'' || after == ',' || after == ')' || after == ' ' || after == '+')
+		    return 1;
+	    }
+	}
+    }
+    return 0;
+}
+
+static int query_wants_video_only(const char *query) {
+    if(!query || !*query) return 0;
+    if(query_has_kind(query, "1") || query_has_kind(query, "32") ||
+       query_has_kind(query, "128") || query_has_kind(query, "65537"))
+	return 0;
+    if(query_has_kind(query, "2") || query_has_kind(query, "64") ||
+       query_has_kind(query, "1024") || query_has_kind(query, "32770") ||
+       query_has_kind(query, "65536"))
+	return 1;
+    return 0;
+}
+
+static int query_wants_music_only(const char *query) {
+    if(!query || !*query) return 0;
+    if(query_has_kind(query, "2") || query_has_kind(query, "64") ||
+       query_has_kind(query, "1024") || query_has_kind(query, "32770") ||
+       query_has_kind(query, "65536"))
+	return 0;
+    if(query_has_kind(query, "1") || query_has_kind(query, "32") ||
+       query_has_kind(query, "128") || query_has_kind(query, "65537"))
+	return 1;
+    return 0;
+}
+
+DAAP_BLOCK *daap_response_playlists(char *name, char *query) {
     DAAP_BLOCK *root=NULL;
     DAAP_BLOCK *mlcl=NULL;
     DAAP_BLOCK *mlit=NULL;
@@ -801,18 +866,25 @@ DAAP_BLOCK *daap_response_playlists(char *name) {
     int cnt_music=0, cnt_mv=0, cnt_movies=0, cnt_tv=0;
     unsigned int db_aemk=0;
     int has_video_cats;
+    int show_music, show_mv, show_movies, show_tv;
     int vpl_count = 0;
     int total_pl;
+    int want_vid_only = query_wants_video_only(query);
+    int want_mus_only = query_wants_music_only(query);
 
     DPRINTF(E_DBG,L_DAAP,"Preparing to send playlists\n");
 
     vpl_collect_stats(&cnt_music, &cnt_mv, &cnt_movies, &cnt_tv, &db_aemk);
     has_video_cats = (cnt_mv > 0 || cnt_movies > 0 || cnt_tv > 0);
-    if(has_video_cats && cnt_music > 0) vpl_count++;
-    if(cnt_mv > 0) vpl_count++;
-    if(cnt_movies > 0) vpl_count++;
-    if(cnt_tv > 0) vpl_count++;
-    total_pl = 1 + vpl_count + db_get_playlist_count();
+    show_music  = (!want_vid_only && has_video_cats && cnt_music > 0);
+    show_mv     = (!want_vid_only && cnt_mv > 0);
+    show_movies = (!want_mus_only && cnt_movies > 0);
+    show_tv     = (!want_mus_only && cnt_tv > 0);
+    if(show_music)  vpl_count++;
+    if(show_mv)     vpl_count++;
+    if(show_movies) vpl_count++;
+    if(show_tv)     vpl_count++;
+    total_pl = 1 + vpl_count + (want_vid_only ? 0 : db_get_playlist_count());
     
     root=daap_add_empty(NULL,"aply");
     if(root) {
@@ -834,17 +906,18 @@ DAAP_BLOCK *daap_response_playlists(char *name) {
 
 	    g = g && mlit;
 
-	    /* Emit virtual special playlists only when video items exist */
-	    if(has_video_cats && cnt_music > 0)
+	    /* Emit virtual special playlists only when matching items exist */
+	    if(show_music)
 		g = g && vpl_add_entry(mlcl, VPL_MUSIC_ID, "Music", 6, cnt_music);
-	    if(cnt_mv > 0)
+	    if(show_mv)
 		g = g && vpl_add_entry(mlcl, VPL_MUSICVIDEOS_ID, "Music Videos", 19, cnt_mv);
-	    if(cnt_movies > 0)
+	    if(show_movies)
 		g = g && vpl_add_entry(mlcl, VPL_MOVIES_ID, "Movies", 4, cnt_movies);
-	    if(cnt_tv > 0)
+	    if(show_tv)
 		g = g && vpl_add_entry(mlcl, VPL_TVSHOWS_ID, "TV Shows", 5, cnt_tv);
 
 	    /* add the rest of the playlists */
+	    if(!want_vid_only) {
 	    henum=db_playlist_enum_begin();
 	    while(henum) {
 		playlistid=db_playlist_enum(&henum);
@@ -868,6 +941,7 @@ DAAP_BLOCK *daap_response_playlists(char *name) {
 		g = g && mlit;
 	    }
 	    db_playlist_enum_end(henum);
+	    }
 	}
 
     }
@@ -880,6 +954,130 @@ DAAP_BLOCK *daap_response_playlists(char *name) {
 	return NULL;
     }
 
+    return root;
+}
+
+typedef struct grp_entry_tag {
+    unsigned long long id;
+    char *name;
+    char *artist;
+    int count;
+    int album_count;
+    unsigned int csum;
+    int has_video;
+    struct grp_entry_tag *next;
+} GRP_ENTRY;
+
+/*
+ * daap_response_groups
+ *
+ * Handle /databases/<id>/groups?group-type=albums|artists (fixes macOS TV.app 400
+ * and enables album/artist artwork tiles on iOS Music).
+ */
+DAAP_BLOCK *daap_response_groups(const char *group_type, char *metaStr, char *query) {
+    int is_artists = (group_type && strcasecmp(group_type, "artists") == 0);
+    const char *root_tag = is_artists ? "agar" : "agal";
+    DAAP_BLOCK *root, *mlcl, *mlit;
+    GRP_ENTRY *head = NULL, *cur_g, *tmp_g;
+    ENUMHANDLE henum;
+    MP3FILE *current;
+    query_node_t *filter = NULL;
+    int g = 1, count = 0;
+
+    (void)metaStr;
+    if(query && *query)
+	filter = query_build(query, song_fields);
+
+    henum = db_enum_begin();
+    while((current = db_enum(&henum))) {
+	const char *key_name;
+	unsigned long long gid;
+	if(filter && !query_test(filter, current))
+	    continue;
+	key_name = is_artists
+	    ? (current->orchestra && *current->orchestra ? current->orchestra : current->artist)
+	    : current->album;
+	if(!key_name || !*key_name)
+	    continue;
+	gid = daap_album_id(key_name);
+	for(cur_g = head; cur_g; cur_g = cur_g->next) {
+	    if(cur_g->id == gid)
+		break;
+	}
+	if(!cur_g) {
+	    cur_g = (GRP_ENTRY *)calloc(1, sizeof(GRP_ENTRY));
+	    if(!cur_g) { g = 0; break; }
+	    cur_g->id = gid;
+	    cur_g->name = strdup(key_name);
+	    if(!is_artists) {
+		const char *art = (current->orchestra && *current->orchestra) ? current->orchestra : current->artist;
+		if(art && *art) cur_g->artist = strdup(art);
+	    }
+	    cur_g->csum = (unsigned int)((current->id * 2654435761U) ^ (unsigned int)current->time_modified);
+	    if(!cur_g->csum) cur_g->csum = 1;
+	    cur_g->has_video = current->has_video;
+	    cur_g->album_count = 1;
+	    cur_g->next = head;
+	    head = cur_g;
+	    count++;
+	}
+	cur_g->count++;
+    }
+    db_enum_end(henum);
+    if(filter) query_free(filter);
+
+    root = daap_add_empty(NULL, (char *)root_tag);
+    if(root && g) {
+	g = (int)daap_add_int(root, "mstt", 200);
+	g = g && daap_add_char(root, "muty", 0);
+	g = g && daap_add_int(root, "mtco", count);
+	g = g && daap_add_int(root, "mrco", count);
+	mlcl = daap_add_empty(root, "mlcl");
+	if(mlcl) {
+	    for(cur_g = head; cur_g && g; cur_g = cur_g->next) {
+		int miid = (int)(cur_g->id & 0x7FFFFFFFULL);
+		if(!miid) miid = 1;
+		mlit = daap_add_empty(mlcl, "mlit");
+		if(mlit) {
+		    g = g && daap_add_int(mlit, "miid", miid);
+		    g = g && daap_add_long(mlit, "mper",
+					   (int)(cur_g->id >> 32),
+					   (int)(cur_g->id & 0xFFFFFFFFULL));
+		    g = g && daap_add_string(mlit, "minm", cur_g->name);
+		    g = g && daap_add_int(mlit, "mimc", cur_g->count);
+		    if(is_artists) {
+			g = g && daap_add_int(mlit, "agac", cur_g->album_count);
+		    } else {
+			g = g && daap_add_long(mlit, "asai",
+					       (int)(cur_g->id >> 32),
+					       (int)(cur_g->id & 0xFFFFFFFFULL));
+			if(cur_g->artist)
+			    g = g && daap_add_string(mlit, "asaa", cur_g->artist);
+			if(!cur_g->has_video) {
+			    g = g && daap_add_short(mlit, "mext", 1);
+			    g = g && daap_add_int(mlit, "aeCS", (int)cur_g->csum);
+			}
+		    }
+		} else {
+		    g = 0;
+		}
+	    }
+	} else {
+	    g = 0;
+	}
+    }
+
+    for(cur_g = head; cur_g; cur_g = tmp_g) {
+	tmp_g = cur_g->next;
+	if(cur_g->name) free(cur_g->name);
+	if(cur_g->artist) free(cur_g->artist);
+	free(cur_g);
+    }
+
+    if(!g && root) {
+	daap_free(root);
+	return NULL;
+    }
     return root;
 }
 
@@ -1000,7 +1198,8 @@ DAAP_BLOCK *daap_response_server_info(char *name, char *client_version) {
 	g = g && daap_add_char(root,"msqy",0); /* queries */
 
 	g = g && daap_add_char(root,"msup",0); /* update */
-	g = g && daap_add_short(root,"asgr",0); /* no groups - required for Apple Music */
+	g = g && daap_add_short(root,"ated",1); /* supports extra_data/artwork */
+	g = g && daap_add_short(root,"asgr",3); /* supports album (1) + artist (2) groups */
 
 #if 0
 	g = g && daap_add_char(root,"mspi",0); /* persistant ids */

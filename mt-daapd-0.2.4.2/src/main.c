@@ -576,9 +576,12 @@ void daap_handler(WS_CONNINFO *pwsc) {
                 if(group_id) {
                     henum = db_enum_begin();
                     while((cur = db_enum(&henum))) {
-                        if(cur->album && daap_album_id(cur->album) == group_id) {
-                            matched_id = cur->id;
-                            break;
+                        if(cur->album) {
+                            unsigned long long aid = daap_album_id(cur->album);
+                            if(aid == group_id || (aid & 0x7FFFFFFFULL) == group_id) {
+                                matched_id = cur->id;
+                                break;
+                            }
                         }
                     }
                     db_enum_end(henum);
@@ -617,10 +620,18 @@ void daap_handler(WS_CONNINFO *pwsc) {
                 }
                 free(uri);
                 config_set_status(pwsc,session_id,"Sending playlist info");
+            } else if (strncasecmp(last,"groups",6)==0) {
+                /* album/artist groups list for TV.app and iOS Music */
+                free(uri);
+                root = daap_response_groups(ws_getvar(pwsc,"group-type"),
+                                            ws_getvar(pwsc,"meta"),
+                                            ws_getvar(pwsc,"query"));
+                config_set_status(pwsc,session_id,"Sending groups");
             } else if (strncasecmp(last,"containers",10)==0) {
                 /* list of playlists */
                 free(uri);
-                root=daap_response_playlists(config.servername);
+                root=daap_response_playlists(config.servername,
+                                             ws_getvar(pwsc,"query"));
                 config_set_status(pwsc,session_id,"Sending playlist info");
             } else if (strncasecmp(last,"browse/",7)==0) {
                 config_set_status(pwsc,session_id,"Compiling browse info");
