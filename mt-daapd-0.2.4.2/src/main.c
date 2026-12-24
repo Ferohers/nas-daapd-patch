@@ -53,6 +53,8 @@
 #include "config.h"
 #endif
 
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -497,6 +499,301 @@ int daap_auth(char *username, char *password) {
     return !strcasecmp(password,config.readpassword);
 }
 
+#define GZCACHE_MAX_FILES 16
+#define GZCACHE_MAX_BYTES (16 * 1024 * 1024)
+#define GZCACHE_MAX_ENTRY_BYTES (8 * 1024 * 1024)
+
+static pthread_mutex_t gzcache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int gzcache_last_ver = -1;
+static unsigned long gzcache_tmp_seq = 0;
+
+static int gzcache_dir_path(char *out, size_t out_sz) {
+    int n;
+    if(!config.dbdir || !config.dbdir[0])
+        return -1;
+    n = snprintf(out, out_sz, "%s/gzcache", config.dbdir);
+    return (n > 0 && (size_t)n < out_sz) ? 0 : -1;
+}
+
+/* Purge cache files: keep_ver <= 0 removes all .gz/.tmp entries; otherwise keeps v<keep_ver>-*.gz */
+static void gzcache_purge_locked(const char *dir, int keep_ver) {
+    DIR *dp = opendir(dir);
+    struct dirent *de;
+    char keep_prefix[32];
+    size_t keep_len = 0;
+
+    if(!dp)
+        return;
+
+    if(keep_ver > 0) {
+        snprintf(keep_prefix, sizeof(keep_prefix), "v%d-", keep_ver);
+        keep_len = strlen(keep_prefix);
+    }
+
+    while((de = readdir(dp)) != NULL) {
+        const char *name = de->d_name;
+        size_t len = strlen(name);
+        int is_gz = (len > 3 && strcmp(name + len - 3, ".gz") == 0);
+        int is_tmp = (strncmp(name, ".tmp-", 5) == 0);
+        if(!is_gz && !is_tmp)
+            continue;
+        if(is_gz && keep_ver > 0 && strncmp(name, keep_prefix, keep_len) == 0)
+            continue;
+        {
+            char path[PATH_MAX];
+            if(snprintf(path, sizeof(path), "%s/%s", dir, name) < (int)sizeof(path))
+                unlink(path);
+        }
+    }
+    closedir(dp);
+}
+
+static void gzcache_purge(int keep_ver) {
+    char dir[PATH_MAX];
+    if(gzcache_dir_path(dir, sizeof(dir)) != 0)
+        return;
+    pthread_mutex_lock(&gzcache_mutex);
+    gzcache_purge_locked(dir, keep_ver);
+    gzcache_last_ver = keep_ver > 0 ? keep_ver : -1;
+    pthread_mutex_unlock(&gzcache_mutex);
+}
+
+static void gzcache_evict_locked(const char *dir, size_t add_bytes) {
+    typedef struct {
+        char name[NAME_MAX + 1];
+        time_t mtime;
+        off_t size;
+    } GZEntry;
+    GZEntry entries[64];
+    int count = 0;
+    unsigned long long total = 0;
+    DIR *dp = opendir(dir);
+    struct dirent *de;
+
+    if(!dp)
+        return;
+
+    while((de = readdir(dp)) != NULL && count < 64) {
+        const char *name = de->d_name;
+        size_t len = strlen(name);
+        char path[PATH_MAX];
+        struct stat st;
+        if(!(len > 3 && strcmp(name + len - 3, ".gz") == 0))
+            continue;
+        if(snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path))
+            continue;
+        if(stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        strncpy(entries[count].name, name, NAME_MAX);
+        entries[count].name[NAME_MAX] = '\0';
+        entries[count].mtime = st.st_mtime;
+        entries[count].size = st.st_size;
+        total += (unsigned long long)st.st_size;
+        count++;
+    }
+    closedir(dp);
+
+    while(count > 0 && (count >= GZCACHE_MAX_FILES || (total + add_bytes) > (unsigned long long)GZCACHE_MAX_BYTES)) {
+        int oldest = 0;
+        int i;
+        char path[PATH_MAX];
+        for(i = 1; i < count; i++) {
+            if(entries[i].mtime < entries[oldest].mtime)
+                oldest = i;
+        }
+        if(snprintf(path, sizeof(path), "%s/%s", dir, entries[oldest].name) < (int)sizeof(path))
+            unlink(path);
+        total = (total >= (unsigned long long)entries[oldest].size)
+            ? (total - (unsigned long long)entries[oldest].size) : 0;
+        entries[oldest] = entries[count - 1];
+        count--;
+    }
+}
+
+static void fnv1a_update(unsigned long long *h, const void *buf, size_t len) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t i;
+    for(i = 0; i < len; i++) {
+        *h ^= (unsigned long long)p[i];
+        *h *= 1099511628211ULL;
+    }
+}
+
+static void fnv1a_update_var(unsigned long long *h, WS_CONNINFO *pwsc, const char *name) {
+    char *v = ws_getvar(pwsc, (char *)name);
+    unsigned char present = v ? 1 : 0;
+    fnv1a_update(h, name, strlen(name) + 1);
+    fnv1a_update(h, &present, 1);
+    if(v)
+        fnv1a_update(h, v, strlen(v) + 1);
+}
+
+static int gzcache_is_cacheable_uri(const char *uri) {
+    const char *p, *slash;
+    if(!uri || strncmp(uri, "/databases/", 11) != 0)
+        return 0;
+    p = uri + 11;
+    slash = strchr(p, '/');
+    if(!slash || slash == p)
+        return 0;
+    p = slash + 1;
+    if(strcasecmp(p, "items") == 0)
+        return 1;
+    if(strcasecmp(p, "containers") == 0)
+        return 1;
+    if(strcasecmp(p, "groups") == 0)
+        return 1;
+    if(strncasecmp(p, "browse/", 7) == 0)
+        return 1;
+    if(strncasecmp(p, "containers/", 11) == 0) {
+        const char *q = strchr(p + 11, '/');
+        if(q && strcasecmp(q + 1, "items") == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int gzcache_client_wants_gzip(WS_CONNINFO *pwsc) {
+    char *ae;
+    if(!config.compress)
+        return 0;
+    ae = ws_getrequestheader(pwsc, "Accept-Encoding");
+    return (ae && strcasestr(ae, "gzip") && !strcasestr(ae, "gzip;q=0")) ? 1 : 0;
+}
+
+static unsigned long long gzcache_key_hash(WS_CONNINFO *pwsc, int ver) {
+    unsigned long long h = 14695981039346656037ULL;
+    const unsigned char *u;
+    fnv1a_update(&h, &ver, sizeof(ver));
+    for(u = (const unsigned char *)pwsc->uri; u && *u; u++) {
+        unsigned char c = (unsigned char)tolower(*u);
+        fnv1a_update(&h, &c, 1);
+    }
+    fnv1a_update(&h, "", 1);
+    fnv1a_update_var(&h, pwsc, "meta");
+    fnv1a_update_var(&h, pwsc, "query");
+    fnv1a_update_var(&h, pwsc, "index");
+    fnv1a_update_var(&h, pwsc, "group-type");
+    fnv1a_update_var(&h, pwsc, "filter");
+    fnv1a_update_var(&h, pwsc, "type");
+    fnv1a_update_var(&h, pwsc, "sort");
+    return h;
+}
+
+static int gzcache_try_serve(WS_CONNINFO *pwsc, int ver, unsigned long long hash, int close_conn) {
+    char dir[PATH_MAX], path[PATH_MAX];
+    int fd;
+    struct stat st;
+    unsigned char magic[2];
+    off_t sent;
+
+    if(gzcache_dir_path(dir, sizeof(dir)) != 0)
+        return 0;
+    if(snprintf(path, sizeof(path), "%s/v%d-%016llx.gz", dir, ver, hash) >= (int)sizeof(path))
+        return 0;
+
+    pthread_mutex_lock(&gzcache_mutex);
+    if(gzcache_last_ver != ver) {
+        gzcache_purge_locked(dir, ver);
+        gzcache_last_ver = ver;
+    }
+    fd = open(path, O_RDONLY);
+    pthread_mutex_unlock(&gzcache_mutex);
+
+    if(fd < 0)
+        return 0;
+
+    if(fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 18 ||
+       pread(fd, magic, 2, 0) != 2 || magic[0] != 0x1f || magic[1] != 0x8b) {
+        r_close(fd);
+        unlink(path);
+        return 0;
+    }
+
+    pwsc->close = close_conn;
+    ws_addresponseheader(pwsc, "Content-Length", "%lld", (long long)st.st_size);
+    ws_addresponseheader(pwsc, "Content-Encoding", "gzip");
+    ws_writefd(pwsc, "HTTP/1.1 200 OK\r\n");
+    ws_emitheaders(pwsc);
+
+    if(pwsc->request_type != RT_HEAD) {
+        sent = copyfile_len(fd, pwsc->fd, st.st_size);
+        if(sent != st.st_size) {
+            DPRINTF(E_INF, L_WS|L_DAAP, "gzcache short send for %s\n", pwsc->uri);
+            pwsc->close = 1;
+        }
+    }
+    r_close(fd);
+    DPRINTF(E_DBG, L_WS|L_DAAP, "gzcache HIT %s (%lld bytes)\n", pwsc->uri, (long long)st.st_size);
+    return 1;
+}
+
+static void gzcache_store(int ver, unsigned long long hash, const void *buf, size_t len) {
+    char dir[PATH_MAX], tmp[PATH_MAX], final[PATH_MAX];
+    int fd;
+    unsigned long seq;
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t rem = len;
+
+    if(!config.compress || ver != db_version())
+        return;
+    if(len < 18 || len > GZCACHE_MAX_ENTRY_BYTES)
+        return;
+    if(p[0] != 0x1f || p[1] != 0x8b)
+        return;
+    if(gzcache_dir_path(dir, sizeof(dir)) != 0)
+        return;
+
+    pthread_mutex_lock(&gzcache_mutex);
+    seq = ++gzcache_tmp_seq;
+    if(mkdir(dir, 0755) != 0 && errno != EEXIST) {
+        pthread_mutex_unlock(&gzcache_mutex);
+        return;
+    }
+    if(gzcache_last_ver != ver) {
+        gzcache_purge_locked(dir, ver);
+        gzcache_last_ver = ver;
+    }
+    gzcache_evict_locked(dir, len);
+    pthread_mutex_unlock(&gzcache_mutex);
+
+    if(snprintf(tmp, sizeof(tmp), "%s/.tmp-%d-%lu-%016llx.gz", dir, (int)getpid(), seq, hash) >= (int)sizeof(tmp))
+        return;
+    if(snprintf(final, sizeof(final), "%s/v%d-%016llx.gz", dir, ver, hash) >= (int)sizeof(final))
+        return;
+
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if(fd < 0)
+        return;
+
+    while(rem > 0) {
+        ssize_t w = write(fd, p, rem);
+        if(w <= 0) {
+            if(w < 0 && errno == EINTR)
+                continue;
+            r_close(fd);
+            unlink(tmp);
+            return;
+        }
+        p += w;
+        rem -= (size_t)w;
+    }
+
+    if(close(fd) != 0) {
+        unlink(tmp);
+        return;
+    }
+
+    pthread_mutex_lock(&gzcache_mutex);
+    if(config.compress && ver == db_version()) {
+        if(rename(tmp, final) != 0)
+            unlink(tmp);
+    } else {
+        unlink(tmp);
+    }
+    pthread_mutex_unlock(&gzcache_mutex);
+}
+
 /**
  * This handles requests that are daap-related.  For example,
  * /server-info, /login, etc.  This should really be split up
@@ -523,6 +820,9 @@ void daap_handler(WS_CONNINFO *pwsc) {
     int start_time;
     int end_time;
     int bytes_written;
+    int gzcache_ver = 0;
+    unsigned long long gzcache_hash = 0;
+    int gzcache_ok = 0;
 
     MP3FILE *pmp3;
     int file_fd;
@@ -596,6 +896,15 @@ void daap_handler(WS_CONNINFO *pwsc) {
         if(0 != (index = ws_getvar(pwsc, "index")))
             daap_handle_index(root, index);
     } else if(strncmp(pwsc->uri,"/databases/",11) == 0) {
+        if(gzcache_is_cacheable_uri(pwsc->uri) && gzcache_client_wants_gzip(pwsc)) {
+            gzcache_ver = db_version();
+            gzcache_hash = gzcache_key_hash(pwsc, gzcache_ver);
+            gzcache_ok = 1;
+            if(gzcache_try_serve(pwsc, gzcache_ver, gzcache_hash, close)) {
+                config_set_status(pwsc,session_id,NULL);
+                return;
+            }
+        }
 
         /* the /databases/ uri will either be:
          *
@@ -756,6 +1065,9 @@ void daap_handler(WS_CONNINFO *pwsc) {
             daap_serialize(root,pwsc->fd,gz);
             if (gzip_compress(gz) > 0) {
               bytes_written = gz->bytes_out;
+              if (gzcache_ok) {
+                gzcache_store(gzcache_ver, gzcache_hash, gz->out, (size_t)bytes_written);
+              }
               ws_writefd(pwsc,"HTTP/1.1 200 OK\r\n");
               ws_addresponseheader(pwsc,"Content-Length","%d",bytes_written);
               ws_addresponseheader(pwsc,"Content-Encoding","gzip");
@@ -1318,6 +1630,8 @@ int main(int argc, char *argv[]) {
     DPRINTF(E_LOG,L_MAIN,"Scanned %d songs in  %d seconds\n",db_get_song_count(),
             end_time-start_time);
 
+    gzcache_purge(0);
+
     config.stop=0;
 
     while(!config.stop) {
@@ -1340,6 +1654,7 @@ int main(int argc, char *argv[]) {
                 config.stop=1;
             }
             config.reload=0;
+            gzcache_purge(0);
             DPRINTF(E_INF,L_MAIN|L_DB|L_SCAN,"Scanned %d songs (was %d) in %d seconds\n",
                     db_get_song_count(),old_song_count,time(NULL)-start_time);
         }
