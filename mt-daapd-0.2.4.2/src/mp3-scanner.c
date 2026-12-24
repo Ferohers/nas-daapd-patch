@@ -2109,7 +2109,14 @@ void make_composite_tags(MP3FILE *song)
 	}
     }
 
-    sprintf(fdescr,"%s audio file",song->type);
+    if(song->has_video) {
+	if(song->type && !strcasecmp(song->type, "mov"))
+	    snprintf(fdescr,sizeof(fdescr),"QuickTime movie file");
+	else
+	    snprintf(fdescr,sizeof(fdescr),"MPEG-4 video file");
+    } else {
+	snprintf(fdescr,sizeof(fdescr),"%s audio file",song->type ? song->type : "audio");
+    }
     song->description = strdup(fdescr);
 
     if(song->url) {

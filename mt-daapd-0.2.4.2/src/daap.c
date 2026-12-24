@@ -142,6 +142,14 @@ DAAP_ITEMS taglist[] = {
 	{ 0x07, "asls", "daap.songlongsize" },
 	{ 0x05, "asvc", "daap.songprimaryvideocodec" },
 	{ 0x07, "asai", "daap.songalbumid" },
+	{ 0x07, "asri", "daap.songartistid" },
+	{ 0x05, "aeSV", "com.apple.itunes.music-sharing-version" },
+	{ 0x09, "aeSN", "com.apple.itunes.series-name" },
+	{ 0x09, "aeEN", "com.apple.itunes.episode-num-str" },
+	{ 0x05, "aeES", "com.apple.itunes.episode-sort" },
+	{ 0x05, "aeSU", "com.apple.itunes.season-num" },
+	{ 0x09, "asss", "daap.sortseriesname" },
+	{ 0x09, "aeCR", "com.apple.itunes.content-rating" },
 	{ 0x03, "ated", "daap.supportsextradata" },
 	{ 0x03, "ased", "daap.songextradata" },
 	{ 0x03, "asac", "daap.songartworkcount" },
@@ -331,7 +339,8 @@ typedef enum {
     metaSongAlbumId,
     metaSongExtraData,
     metaSongArtworkCount,
-    metaArtworkChecksum
+    metaArtworkChecksum,
+    metaSongArtistId
 } MetaFieldName_t;
 
 // structure mapping meta= tag names to bit numbers
@@ -391,6 +400,7 @@ static MetaDataMap	gSongMetaDataMap[] = {
     { "daap.songlongsize", metaSongLongSize },
     { "daap.songprimaryvideocodec", metaSongVideoCodec },
     { "daap.songalbumid", metaSongAlbumId },
+    { "daap.songartistid", metaSongArtistId },
     { "daap.songextradata", metaSongExtraData },
     { "daap.songartworkcount", metaSongArtworkCount },
     { "com.apple.itunes.artworkchecksum", metaArtworkChecksum },
@@ -605,6 +615,24 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 	if(song->artist && wantsMeta(meta, metaSongArtist))
 	    g = g && daap_add_string(mlit,"asar",song->artist);
 
+	if((song->orchestra || song->artist) && wantsMeta(meta, metaSongArtistId)) {
+	    const char *art = (song->orchestra && *song->orchestra) ? song->orchestra : song->artist;
+	    unsigned long long arid = daap_album_id(art);
+	    if(arid)
+		g = g && daap_add_long(mlit,"asri",
+				       (int)(arid >> 32),
+				       (int)(arid & 0xFFFFFFFFULL));
+	}
+
+	if(song->has_video && meta == (MetaField_t)-1ll) {
+	    g = g && daap_add_string(mlit,"aeSN","");
+	    g = g && daap_add_string(mlit,"aeEN","");
+	    g = g && daap_add_int(mlit,"aeES",0);
+	    g = g && daap_add_int(mlit,"aeSU",0);
+	    g = g && daap_add_string(mlit,"asss","");
+	    g = g && daap_add_string(mlit,"aeCR","");
+	}
+
 	if(song->bpm && (wantsMeta(meta, metaSongBPM)))
 	    g = g && daap_add_short(mlit,"asbt",song->bpm); /* bpm */
 
@@ -731,6 +759,11 @@ DAAP_BLOCK *daap_response_update(int fd, int clientver) {
 	tv.tv_usec=0;
 
 	result=select(fd+1,&rset,NULL,NULL,&tv);
+	if(result < 0) {
+	    if(errno == EINTR)
+		continue;
+	    return NULL;
+	}
 	if(FD_ISSET(fd,&rset)) {
 	    /* can't be ready for read, must be error */
 	    DPRINTF(E_DBG,L_DAAP,"Socket closed?\n");
@@ -1149,8 +1182,8 @@ DAAP_BLOCK *daap_response_dbinfo(char *name) {
 DAAP_BLOCK *daap_response_server_info(char *name, char *client_version) {
     DAAP_BLOCK *root;
     int g=1;
-    int mpro = 2 << 16;
-    int apro = 3 << 16;
+    int mpro = 0x0002000d; /* 131085 - match modern Home Sharing */
+    int apro = 0x0003000d; /* 196621 - match modern Home Sharing */
 
     DPRINTF(E_DBG,L_DAAP,"Preparing to send server-info for client ver %s\n",client_version);
 
@@ -1170,6 +1203,7 @@ DAAP_BLOCK *daap_response_server_info(char *name, char *client_version) {
 	g = (int)daap_add_int(root,"mstt",200); /* result */
 	g = g && daap_add_int(root,"mpro",mpro); /* dmap proto ? */
 	g = g && daap_add_int(root,"apro",apro); /* daap protocol */
+	g = g && daap_add_int(root,"aeSV",0x00030010); /* 196624 - music-sharing-version */
 
 	g = g && daap_add_string(root,"minm",name); /* server name */
 
@@ -1191,14 +1225,15 @@ DAAP_BLOCK *daap_response_server_info(char *name, char *client_version) {
 	   support, the actual value is required to be zero, I've
 	   commented out the ones I don't believe are actually
 	   supported */
-	g = g && daap_add_char(root,"msex",0); /* extensions */
-	g = g && daap_add_char(root,"msix",0); /* indexing? */
+	g = g && daap_add_char(root,"msex",1); /* extensions */
+	g = g && daap_add_char(root,"msix",1); /* indexing */
 
-	g = g && daap_add_char(root,"msbr",0); /* browsing */
-	g = g && daap_add_char(root,"msqy",0); /* queries */
+	g = g && daap_add_char(root,"msbr",1); /* browsing */
+	g = g && daap_add_char(root,"msqy",1); /* queries */
 
-	g = g && daap_add_char(root,"msup",0); /* update */
-	g = g && daap_add_short(root,"ated",1); /* supports extra_data/artwork */
+	g = g && daap_add_char(root,"msup",1); /* update */
+	g = g && daap_add_char(root,"mspi",1); /* persistent ids */
+	g = g && daap_add_short(root,"ated",7); /* supports extra_data/artwork */
 	g = g && daap_add_short(root,"asgr",0); /* no groups - required for Apple Music and TV.app */
 
 #if 0
@@ -1287,6 +1322,8 @@ DAAP_BLOCK *daap_response_playlist_items(unsigned int playlist, char* metaStr, c
 			songs++;
 			mlit=daap_add_song_entry(mlcl, current, meta);
 			if(0 != mlit) {
+			    if(!wantsMeta(meta, metaItemKind))
+				g = g && daap_add_char(mlit,"mikd",current->item_kind);
 			    if(wantsMeta(meta, metaContainerItemId))
 				g = g && daap_add_int(mlit,"mcti",current->id);
 			} else g=0;
@@ -1302,6 +1339,8 @@ DAAP_BLOCK *daap_response_playlist_items(unsigned int playlist, char* metaStr, c
 			    DPRINTF(E_DBG,L_DAAP|L_PL,"Adding itemid %lu\n",itemid);
 			    mlit=daap_add_song_entry(mlcl,current,meta);
 			    if(0 != mlit) {
+				if(!wantsMeta(meta, metaItemKind))
+				    g = g && daap_add_char(mlit,"mikd",current->item_kind);
 				if(wantsMeta(meta, metaContainerItemId)) // current->id?
 				    //				    g = g && daap_add_int(mlit,"mcti",playlist);
 				    g = g && daap_add_int(mlit,"mcti",current->id);

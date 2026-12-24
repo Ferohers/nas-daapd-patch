@@ -351,16 +351,28 @@ static unsigned char *extract_folder_artwork(const char *song_path, size_t *out_
     return NULL;
 }
 
+static const unsigned char k_video_placeholder_png[] = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+    0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xd0, 0xd2, 0xd2, 0x03,
+    0x00, 0x01, 0x04, 0x00, 0x83, 0x9e, 0x29, 0x53, 0xf0, 0x00, 0x00, 0x00,
+    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
+};
+
 static void serve_item_artwork(WS_CONNINFO *pwsc, unsigned long int item_id) {
     MP3FILE *pmp3;
     unsigned char *img = NULL;
     size_t img_len = 0;
+    int is_video = 0;
 
     pmp3 = db_find(item_id);
     if(!pmp3) {
         ws_returnerror(pwsc, 204, "No Content");
         return;
     }
+
+    is_video = pmp3->has_video;
 
     if(pmp3->path && pmp3->type) {
         if(!strcasecmp(pmp3->type, "mp3")) {
@@ -382,6 +394,20 @@ static void serve_item_artwork(WS_CONNINFO *pwsc, unsigned long int item_id) {
 
     if(!img || img_len == 0) {
         if(img) free(img);
+        if(is_video) {
+            /* TV.app refuses to display video tiles if artwork returns 204 */
+            ws_addresponseheader(pwsc, "Content-Type", "image/png");
+            ws_addresponseheader(pwsc, "Content-Length", "%lu",
+                                 (unsigned long)sizeof(k_video_placeholder_png));
+            ws_addresponseheader(pwsc, "Cache-Control", "public, max-age=3600");
+            ws_writefd(pwsc, "HTTP/1.1 200 OK\r\n");
+            ws_emitheaders(pwsc);
+            if(pwsc->request_type != RT_HEAD) {
+                r_write(pwsc->fd, (unsigned char *)k_video_placeholder_png,
+                        sizeof(k_video_placeholder_png));
+            }
+            return;
+        }
         ws_returnerror(pwsc, 204, "No Content");
         return;
     }
@@ -491,15 +517,24 @@ void daap_handler(WS_CONNINFO *pwsc) {
         config_set_status(pwsc,session_id,"Logging in");
         root=daap_response_login(pwsc->hostname);
     } else if (!strcasecmp(pwsc->uri,"/update")) {
-        if(!ws_getvar(pwsc,"delta")) { /* first check */
+        int is_poll = 0;
+        char *delta_str = ws_getvar(pwsc,"delta");
+        char *rev_str = ws_getvar(pwsc,"revision-number");
+        if(delta_str) {
+            clientrev=atoi(delta_str);
+            is_poll=1;
+            config_set_status(pwsc,session_id,"Waiting for DB updates");
+        } else if(rev_str && atoi(rev_str) >= db_version()) {
+            /* iOS Home Sharing polls with revision-number=<cur> and no delta= */
+            clientrev=db_version();
+            is_poll=1;
+            config_set_status(pwsc,session_id,"Waiting for DB updates");
+        } else { /* first check */
             clientrev=db_version() - 1;
             config_set_status(pwsc,session_id,"Sending database");
-        } else {
-            clientrev=atoi(ws_getvar(pwsc,"delta"));
-            config_set_status(pwsc,session_id,"Waiting for DB updates");
         }
         root=daap_response_update(pwsc->fd,clientrev);
-        if((ws_getvar(pwsc,"delta")) && (root==NULL)) {
+        if(is_poll && (root==NULL)) {
             DPRINTF(E_LOG,L_WS,"Client %s disconnected\n",pwsc->hostname);
             config_set_status(pwsc,session_id,NULL);
             pwsc->close=1;
