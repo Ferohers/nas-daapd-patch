@@ -78,6 +78,7 @@ for cmdf in /proc/[0-9]*/cmdline; do
         fi
     fi
 done
+rm -f /etc/daap-disable-avahi
 rm -rf "$WILDCARD_DIR" "$WILDCARD_CONF" "$WILDCARD_LOG" && echo "Removed wildcard mDNS responder files"
 
 # Restore original files

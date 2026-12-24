@@ -12,7 +12,18 @@ HS_GROUP_ID="${HS_GROUP_ID:-${2:-}}"
 # Optional: set HS_WILDCARD=1 to install the wildcard mDNS responder instead of
 # per-account Avahi home-sharing*.service files (no per-account UUID required).
 HS_WILDCARD="${HS_WILDCARD:-0}"
+# Optional: HS_PLAIN_DAAP=0|1 controls legacy _daap._tcp (daap.service).
+# Default: 0 (off) when HS_WILDCARD=1 so Home Sharing is the default without
+# macOS dual-mount; 1 (on) otherwise for backwards compatibility.
+if [ -z "${HS_PLAIN_DAAP+x}" ]; then
+    if [ "$HS_WILDCARD" = "1" ]; then
+        HS_PLAIN_DAAP="0"
+    else
+        HS_PLAIN_DAAP="1"
+    fi
+fi
 HS_LAN_IP="${HS_LAN_IP:-}"
+DAAP_DISABLE_FLAG="/etc/daap-disable-avahi"
 
 BACKUP_DIR="/root/daapd_backup_orig"
 MTDAAPD_BIN="/usr/sbin/mt-daapd"
@@ -154,7 +165,7 @@ echo "Installed patched $MTDAAPD_BIN"
 mkdir -p "$(dirname "$SONGS_GDB")"
 rm -f "$SONGS_GDB" /media/internal_*/shares/*/data/songs.gdb 2>/dev/null || true
 
-# 6. Patch Unicorn Bonjour iTunes module to persist Database ID in daap.service
+# 6. Patch Unicorn Bonjour iTunes module to persist Database ID and respect /etc/daap-disable-avahi
 PYTHON_BIN="python2.7"
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
     PYTHON_BIN="python"
@@ -165,6 +176,7 @@ p = "/usr/lib/python2.7/site-packages/unicorn/network/bonjour/itunes.py"
 with open(p, "r") as f:
     s = f.read()
 
+changed = False
 if "Database ID=" not in s:
     old_txt = "        <txt-record>Machine ID=%s</txt-record>"
     new_txt = "        <txt-record>Database ID=%s</txt-record>\n        <txt-record>Machine ID=%s</txt-record>"
@@ -175,7 +187,20 @@ if "Database ID=" not in s:
     new_fmt = "DAAP_AVAHI_SERVICE_CONTENT % (mac_uid, mac_uid, network_config.hostname),"
     assert old_fmt in s, "format tuple not found in bonjour/itunes.py"
     s = s.replace(old_fmt, new_fmt, 1)
+    changed = True
 
+if "/etc/daap-disable-avahi" not in s:
+    if "\nimport os\n" not in s and not s.startswith("import os\n"):
+        old_imp = "from unicorn.core.module"
+        assert old_imp in s, "import block not found in bonjour/itunes.py"
+        s = s.replace(old_imp, "import os\n" + old_imp, 1)
+    old_cond = "if not itunes_module.enabled or len(shares_set) == 0:"
+    new_cond = "if not itunes_module.enabled or len(shares_set) == 0 or os.path.exists('/etc/daap-disable-avahi'):"
+    assert old_cond in s, "get_service condition not found in bonjour/itunes.py"
+    s = s.replace(old_cond, new_cond, 1)
+    changed = True
+
+if changed:
     with open(p, "w") as f:
         f.write(s)
     print("Patched " + p)
@@ -212,41 +237,68 @@ else:
     print("Already patched: " + p)
 PYEOF
 
-"$PYTHON_BIN" -m py_compile "$BONJOUR_ITUNES_PY" "$MEDIA_ITUNES_PY"
-"$PYTHON_BIN" -OO -m py_compile "$BONJOUR_ITUNES_PY" "$MEDIA_ITUNES_PY" 2>/dev/null || \
-    "$PYTHON_BIN" -O -m py_compile "$BONJOUR_ITUNES_PY" "$MEDIA_ITUNES_PY"
+"$PYTHON_BIN" -c 'import py_compile, sys
+for p in sys.argv[1:]:
+    py_compile.compile(p, doraise=True)' "$BONJOUR_ITUNES_PY" "$MEDIA_ITUNES_PY"
+"$PYTHON_BIN" -OO -c 'import py_compile, sys
+for p in sys.argv[1:]:
+    py_compile.compile(p, doraise=True)' "$BONJOUR_ITUNES_PY" "$MEDIA_ITUNES_PY" 2>/dev/null || \
+    "$PYTHON_BIN" -O -c 'import py_compile, sys
+for p in sys.argv[1:]:
+    py_compile.compile(p, doraise=True)' "$BONJOUR_ITUNES_PY" "$MEDIA_ITUNES_PY"
 
-# 8. Update live /etc/avahi/services/daap.service and /etc/mt-daapd.conf immediately
-"$PYTHON_BIN" - << 'PYEOF'
-import re
-p = "/etc/avahi/services/daap.service"
-with open(p, "r") as f:
-    s = f.read()
-if "Database ID=" not in s:
-    m = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s)
-    assert m, "Machine ID not found in daap.service"
-    mid = m.group(1)
-    s = s.replace(
-        "<txt-record>Machine ID=%s</txt-record>" % mid,
-        "<txt-record>Database ID=%s</txt-record>\n        <txt-record>Machine ID=%s</txt-record>" % (mid, mid),
-        1,
-    )
-    with open(p, "w") as f:
-        f.write(s)
-    print("Updated " + p)
-else:
-    print("Already updated: " + p)
-
+# 8. Update /etc/mt-daapd.conf and legacy /etc/avahi/services/daap.service
+HS_PLAIN_DAAP="$HS_PLAIN_DAAP" "$PYTHON_BIN" - << 'PYEOF'
+import os, re, shutil
 c = "/etc/mt-daapd.conf"
-with open(c, "r") as f:
-    cs = f.read()
-cs_new = re.sub(r"^process_m3u\s+0\b", "process_m3u 1", cs, flags=re.M)
-if cs_new != cs:
-    with open(c, "w") as f:
-        f.write(cs_new)
-    print("Updated " + c)
+if os.path.exists(c):
+    with open(c, "r") as f:
+        cs = f.read()
+    cs_new = re.sub(r"^process_m3u\s+0\b", "process_m3u 1", cs, flags=re.M)
+    if cs_new != cs:
+        with open(c, "w") as f:
+            f.write(cs_new)
+        print("Updated " + c)
+    else:
+        print("Already updated: " + c)
+
+plain_on = (os.environ.get("HS_PLAIN_DAAP", "1").strip() == "1")
+flag = "/etc/daap-disable-avahi"
+p = "/etc/avahi/services/daap.service"
+bak = "/root/daapd_backup_orig/daap.service"
+
+if plain_on:
+    if os.path.exists(flag):
+        os.remove(flag)
+    if not os.path.exists(p) and os.path.exists(bak):
+        shutil.copy2(bak, p)
+        print("Restored " + p + " (legacy DAAP enabled)")
+    if os.path.exists(p):
+        with open(p, "r") as f:
+            s = f.read()
+        if "Database ID=" not in s:
+            m = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s)
+            if m:
+                mid = m.group(1)
+                s = s.replace(
+                    "<txt-record>Machine ID=%s</txt-record>" % mid,
+                    "<txt-record>Database ID=%s</txt-record>\n        <txt-record>Machine ID=%s</txt-record>" % (mid, mid),
+                    1,
+                )
+                with open(p, "w") as f:
+                    f.write(s)
+                print("Updated " + p)
+        else:
+            print("Already updated: " + p)
+    print("Legacy plain DAAP (_daap._tcp): ENABLED")
 else:
-    print("Already updated: " + c)
+    with open(flag, "w") as f:
+        f.write("disabled\n")
+    if os.path.exists(p):
+        os.remove(p)
+        print("Removed " + p + " (legacy DAAP disabled; flag " + flag + " set)")
+    else:
+        print("Legacy plain DAAP (_daap._tcp): DISABLED (flag " + flag + " set)")
 PYEOF
 
 # 8b. Home Sharing advertisement (iPhone Music picker lists only _home-sharing services)
@@ -292,27 +344,54 @@ def detect_lan_ip():
         pass
     raise RuntimeError("Could not detect NAS LAN IPv4 address; re-run with HS_LAN_IP=<ip>")
 
-svc_path = "/etc/avahi/services/daap.service"
-if not os.path.exists(svc_path):
-    print("Note: %s not present yet; skipping wildcard-mdns.conf generation (enable iTunes Server in NAS UI, then re-run)." % svc_path)
-    raise SystemExit(0)
+def load_daap_identity():
+    short_host = socket.gethostname().split(".")[0]
+    for svc_path in ("/etc/avahi/services/daap.service", "/root/daapd_backup_orig/daap.service"):
+        if os.path.exists(svc_path):
+            with open(svc_path, "r") as f:
+                s = f.read()
+            m_mn = re.search(r"<txt-record>Machine Name=([^<]+)</txt-record>", s)
+            m_nm = re.search(r"<name[^>]*>([^<]+)</name>", s)
+            raw_name = (m_mn.group(1) if m_mn else (m_nm.group(1) if m_nm else short_host)).strip()
+            name = unescape(raw_name, {"&apos;": "'", "&quot;": '"'})
+            if "%h" in name:
+                name = name.replace("%h", short_host)
+            m_port = re.search(r"<port>([^<]+)</port>", s)
+            port = m_port.group(1).strip() if m_port else "3689"
+            m_mid = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s)
+            if m_mid:
+                return name, port, m_mid.group(1).strip(), short_host
+    # Fallback: read /etc/mt-daapd.conf + NIC MAC address (same formula as Unicorn)
+    name = short_host
+    port = "3689"
+    conf = "/etc/mt-daapd.conf"
+    if os.path.exists(conf):
+        with open(conf, "r") as f:
+            cs = f.read()
+        m_sn = re.search(r"^\s*servername\s+(.+)$", cs, re.M)
+        if m_sn:
+            name = m_sn.group(1).strip()
+        m_pt = re.search(r"^\s*port\s+(\d+)\b", cs, re.M)
+        if m_pt:
+            port = m_pt.group(1).strip()
+    mid = None
+    net_dir = "/sys/class/net"
+    if os.path.isdir(net_dir):
+        for iface in sorted(os.listdir(net_dir)):
+            if iface == "lo":
+                continue
+            addr_path = os.path.join(net_dir, iface, "address")
+            if os.path.exists(addr_path):
+                with open(addr_path, "r") as f:
+                    mac = f.read().strip().replace(":", "").upper()
+                if len(mac) == 12 and mac != "000000000000":
+                    mid = mac
+                    break
+    if not mid:
+        raise RuntimeError("Could not determine Machine ID (no daap.service or NIC MAC found)")
+    return name, port, mid, short_host
 
-with open(svc_path, "r") as f:
-    s = f.read()
-
-short_host = socket.gethostname().split(".")[0]
-m_mn = re.search(r"<txt-record>Machine Name=([^<]+)</txt-record>", s)
-m_nm = re.search(r"<name[^>]*>([^<]+)</name>", s)
-raw_name = (m_mn.group(1) if m_mn else (m_nm.group(1) if m_nm else short_host)).strip()
-name = unescape(raw_name, {"&apos;": "'", "&quot;": '"'})
-if "%h" in name:
-    name = name.replace("%h", short_host)
-
-m_port = re.search(r"<port>([^<]+)</port>", s)
-port = m_port.group(1).strip() if m_port else "3689"
-m_mid = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s)
-assert m_mid, "Machine ID not found in /etc/avahi/services/daap.service"
-mid = m_mid.group(1).strip()
+name, port, mid, short_host = load_daap_identity()
 
 cid_path = "/root/daapd_backup_orig/home-sharing-client-id"
 if os.path.exists(cid_path):
@@ -414,28 +493,58 @@ import os, re, socket, uuid
 from xml.sax.saxutils import escape, unescape
 # Comma-separated list: one advertisement per account group (e.g. yours + your spouse's).
 # For any-account discovery without listing UUIDs, re-run with HS_WILDCARD=1.
-svc_path = "/etc/avahi/services/daap.service"
-if not os.path.exists(svc_path):
-    print("Note: %s not present yet; skipping Home Sharing advertisement." % svc_path)
-    raise SystemExit(0)
+def load_daap_identity():
+    short_host = socket.gethostname().split(".")[0]
+    for svc_path in ("/etc/avahi/services/daap.service", "/root/daapd_backup_orig/daap.service"):
+        if os.path.exists(svc_path):
+            with open(svc_path, "r") as f:
+                s = f.read()
+            m_mn = re.search(r"<txt-record>Machine Name=([^<]+)</txt-record>", s)
+            m_nm = re.search(r"<name[^>]*>([^<]+)</name>", s)
+            raw_name = (m_mn.group(1) if m_mn else (m_nm.group(1) if m_nm else short_host)).strip()
+            name = unescape(raw_name, {"&apos;": "'", "&quot;": '"'})
+            if "%h" in name:
+                name = name.replace("%h", short_host)
+            m_port = re.search(r"<port>([^<]+)</port>", s)
+            port = m_port.group(1).strip() if m_port else "3689"
+            m_mid = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s)
+            if m_mid:
+                return name, port, m_mid.group(1).strip()
+    name = short_host
+    port = "3689"
+    conf = "/etc/mt-daapd.conf"
+    if os.path.exists(conf):
+        with open(conf, "r") as f:
+            cs = f.read()
+        m_sn = re.search(r"^\s*servername\s+(.+)$", cs, re.M)
+        if m_sn:
+            name = m_sn.group(1).strip()
+        m_pt = re.search(r"^\s*port\s+(\d+)\b", cs, re.M)
+        if m_pt:
+            port = m_pt.group(1).strip()
+    mid = None
+    net_dir = "/sys/class/net"
+    if os.path.isdir(net_dir):
+        for iface in sorted(os.listdir(net_dir)):
+            if iface == "lo":
+                continue
+            addr_path = os.path.join(net_dir, iface, "address")
+            if os.path.exists(addr_path):
+                with open(addr_path, "r") as f:
+                    mac = f.read().strip().replace(":", "").upper()
+                if len(mac) == 12 and mac != "000000000000":
+                    mid = mac
+                    break
+    if not mid:
+        raise RuntimeError("Could not determine Machine ID (no daap.service or NIC MAC found)")
+    return name, port, mid
+
 groups = [g.strip() for g in os.environ["HS_GROUP_ID"].split(",") if g.strip()]
 assert groups, "no Home Sharing group id given"
+name, port, mid = load_daap_identity()
 for idx, raw_group in enumerate(groups):
     assert re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", raw_group), "bad Home Sharing group id: %r" % raw_group
     group = str(uuid.UUID(raw_group))
-    with open(svc_path, "r") as f:
-        s = f.read()
-    m_mn = re.search(r"<txt-record>Machine Name=([^<]+)</txt-record>", s)
-    m_nm = re.search(r"<name[^>]*>([^<]+)</name>", s)
-    raw_name = (m_mn.group(1) if m_mn else (m_nm.group(1) if m_nm else socket.gethostname())).strip()
-    name = unescape(raw_name, {"&apos;": "'", "&quot;": '"'})
-    if "%h" in name:
-        name = name.replace("%h", socket.gethostname().split(".")[0])
-    m_port = re.search(r"<port>([^<]+)</port>", s)
-    port = m_port.group(1).strip() if m_port else "3689"
-    m_mid = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s)
-    assert m_mid, "Machine ID not found in /etc/avahi/services/daap.service"
-    mid = m_mid.group(1).strip()
     cid_path = "/root/daapd_backup_orig/home-sharing-client-id"
     if os.path.exists(cid_path):
         with open(cid_path, "r") as f:
@@ -467,6 +576,7 @@ for idx, raw_group in enumerate(groups):
 PYEOF
 else
     stop_wildcard
+    rm -f "$HS_SERVICE" /etc/avahi/services/home-sharing-*.service
     echo "No Home Sharing group id given and HS_WILDCARD!=1; skipping _home-sharing advertisement (iPhone Music will not list this library)."
 fi
 
