@@ -1199,7 +1199,7 @@ DAAP_BLOCK *daap_response_server_info(char *name, char *client_version) {
 
 	g = g && daap_add_char(root,"msup",0); /* update */
 	g = g && daap_add_short(root,"ated",1); /* supports extra_data/artwork */
-	g = g && daap_add_short(root,"asgr",3); /* supports album (1) + artist (2) groups */
+	g = g && daap_add_short(root,"asgr",0); /* no groups - required for Apple Music and TV.app */
 
 #if 0
 	g = g && daap_add_char(root,"mspi",0); /* persistant ids */
