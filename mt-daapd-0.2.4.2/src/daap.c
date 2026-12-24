@@ -342,7 +342,12 @@ typedef enum {
     metaSongExtraData,
     metaSongArtworkCount,
     metaArtworkChecksum,
-    metaSongArtistId
+    metaSongArtistId,
+    metaSeriesName,
+    metaEpisodeNumStr,
+    metaEpisodeSort,
+    metaSeasonNum,
+    metaSortSeriesName
 } MetaFieldName_t;
 
 // structure mapping meta= tag names to bit numbers
@@ -406,6 +411,11 @@ static MetaDataMap	gSongMetaDataMap[] = {
     { "daap.songextradata", metaSongExtraData },
     { "daap.songartworkcount", metaSongArtworkCount },
     { "com.apple.itunes.artworkchecksum", metaArtworkChecksum },
+    { "com.apple.itunes.series-name", metaSeriesName },
+    { "com.apple.itunes.episode-num-str", metaEpisodeNumStr },
+    { "com.apple.itunes.episode-sort", metaEpisodeSort },
+    { "com.apple.itunes.season-num", metaSeasonNum },
+    { "daap.sortseriesname", metaSortSeriesName },
     { 0,			0 }
 };
 
@@ -553,6 +563,149 @@ unsigned long long daap_album_id(const char *album) {
     return h ? h : 1ULL;
 }
 
+static const char *daap_skip_article(const char *s) {
+    if(!s) return "";
+    if(!strncasecmp(s, "The ", 4) && s[4]) return s + 4;
+    if(!strncasecmp(s, "A ", 2) && s[2]) return s + 2;
+    if(!strncasecmp(s, "An ", 3) && s[3]) return s + 3;
+    return s;
+}
+
+/* Parse TV show grouping info (series name, season, episode, optional episode title)
+ * from filename/title with zero DB schema changes. Supports:
+ *   "Paradise (2025) - S01E01 - Wildcat Is Down.mp4"
+ *   "Paradise 2025.S01E01.Wildcat is Down.mp4"
+ *   "Show.Name.1x02.Title.mp4"
+ */
+static int daap_parse_tv_info(const MP3FILE *song,
+			      char *show_out, size_t show_sz,
+			      char *ep_title_out, size_t ep_title_sz,
+			      int *season_out, int *episode_out) {
+    const char *src;
+    char buf[256];
+    char *dot_ext;
+    char *p;
+    size_t len;
+    int season = 0, episode = 0;
+    char *ep_start = NULL;
+    char *ep_end = NULL;
+
+    show_out[0] = '\0';
+    ep_title_out[0] = '\0';
+    *season_out = 0;
+    *episode_out = 0;
+
+    if(!song || !song->has_video || song->media_kind != 64)
+	return 0;
+
+    src = (song->fname && *song->fname) ? song->fname : song->title;
+    if(!src || !*src)
+	return 0;
+
+    strncpy(buf, src, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    /* Strip file extension */
+    dot_ext = strrchr(buf, '.');
+    if(dot_ext && (!strcasecmp(dot_ext, ".mp4") || !strcasecmp(dot_ext, ".m4v") || !strcasecmp(dot_ext, ".mov")))
+	*dot_ext = '\0';
+
+    /* Normalize '.' and '_' to spaces */
+    for(p = buf; *p; p++) {
+	if(*p == '.' || *p == '_')
+	    *p = ' ';
+    }
+
+    /* Find SxxExx or NxNN token */
+    for(p = buf; *p; p++) {
+	if((*p == 'S' || *p == 's') && (p == buf || p[-1] == ' ' || p[-1] == '-' || p[-1] == '(')) {
+	    char *q = p + 1;
+	    if(*q >= '0' && *q <= '9') {
+		int s = 0, e = 0;
+		while(*q >= '0' && *q <= '9') { s = s * 10 + (*q - '0'); q++; }
+		while(*q == ' ') q++;
+		if((*q == 'E' || *q == 'e') && q[1] >= '0' && q[1] <= '9') {
+		    q++;
+		    while(*q >= '0' && *q <= '9') { e = e * 10 + (*q - '0'); q++; }
+		    if(s > 0 && s < 100 && e > 0 && e < 1000 &&
+		       (*q == '\0' || *q == ' ' || *q == '-' || *q == ')')) {
+			season = s; episode = e;
+			ep_start = p; ep_end = q;
+			break;
+		    }
+		}
+	    }
+	}
+	if(*p >= '0' && *p <= '9' && (p == buf || p[-1] == ' ' || p[-1] == '-')) {
+	    char *q = p;
+	    int s = 0, e = 0;
+	    while(*q >= '0' && *q <= '9') { s = s * 10 + (*q - '0'); q++; }
+	    if((*q == 'x' || *q == 'X') && q[1] >= '0' && q[1] <= '9' && q[2] >= '0' && q[2] <= '9') {
+		q++;
+		while(*q >= '0' && *q <= '9') { e = e * 10 + (*q - '0'); q++; }
+		if(s > 0 && s < 100 && e > 0 && e < 1000 &&
+		   (*q == '\0' || *q == ' ' || *q == '-' || *q == ')')) {
+		    season = s; episode = e;
+		    ep_start = p; ep_end = q;
+		    break;
+		}
+	    }
+	}
+    }
+
+    if(!ep_start)
+	return 0;
+
+    /* Extract show name before SxxExx */
+    {
+	size_t slen = (size_t)(ep_start - buf);
+	if(slen >= show_sz) slen = show_sz - 1;
+	memcpy(show_out, buf, slen);
+	show_out[slen] = '\0';
+	/* Trim trailing separators */
+	len = strlen(show_out);
+	while(len > 0 && (show_out[len - 1] == ' ' || show_out[len - 1] == '-'))
+	    show_out[--len] = '\0';
+	/* Strip trailing "(YYYY)" or "YYYY" so episodes with/without year group together */
+	if(len >= 6 && show_out[len - 1] == ')' && show_out[len - 6] == '(' &&
+	   (show_out[len - 5] == '1' || show_out[len - 5] == '2')) {
+	    show_out[len - 6] = '\0';
+	    len -= 6;
+	    while(len > 0 && (show_out[len - 1] == ' ' || show_out[len - 1] == '-'))
+		show_out[--len] = '\0';
+	} else if(len >= 5 && show_out[len - 5] == ' ' &&
+		  (show_out[len - 4] == '1' || show_out[len - 4] == '2') &&
+		  show_out[len - 3] >= '0' && show_out[len - 3] <= '9' &&
+		  show_out[len - 2] >= '0' && show_out[len - 2] <= '9' &&
+		  show_out[len - 1] >= '0' && show_out[len - 1] <= '9') {
+	    show_out[len - 5] = '\0';
+	    len -= 5;
+	    while(len > 0 && (show_out[len - 1] == ' ' || show_out[len - 1] == '-'))
+		show_out[--len] = '\0';
+	}
+    }
+
+    /* Extract optional episode title after SxxExx */
+    if(ep_end && *ep_end) {
+	p = ep_end;
+	while(*p == ' ' || *p == '-' || *p == ')') p++;
+	if(*p) {
+	    strncpy(ep_title_out, p, ep_title_sz - 1);
+	    ep_title_out[ep_title_sz - 1] = '\0';
+	    len = strlen(ep_title_out);
+	    while(len > 0 && (ep_title_out[len - 1] == ' ' || ep_title_out[len - 1] == '-'))
+		ep_title_out[--len] = '\0';
+	}
+    }
+
+    if(!show_out[0])
+	return 0;
+
+    *season_out = season;
+    *episode_out = episode;
+    return 1;
+}
+
 static unsigned int daap_artwork_checksum(const MP3FILE *song) {
     unsigned int csum = (unsigned int)((song->id * 2654435761U) ^ (unsigned int)song->time_modified);
     if(song->has_video && song->path) {
@@ -615,6 +768,12 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 {
     DAAP_BLOCK* mlit;
     int g = 1;
+    char tv_show[128];
+    char tv_ep_title[128];
+    int tv_season = 0, tv_episode = 0;
+    int has_tv = daap_parse_tv_info(song, tv_show, sizeof(tv_show),
+				    tv_ep_title, sizeof(tv_ep_title),
+				    &tv_season, &tv_episode);
 
     mlit=daap_add_empty(mlcl,"mlit");
     if(mlit) {
@@ -679,13 +838,35 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 				       (int)(arid & 0xFFFFFFFFULL));
 	}
 
-	if(song->has_video && meta == (MetaField_t)-1ll) {
-	    g = g && daap_add_string(mlit,"aeSN","");
-	    g = g && daap_add_string(mlit,"aeEN","");
-	    g = g && daap_add_int(mlit,"aeES",0);
-	    g = g && daap_add_int(mlit,"aeSU",0);
-	    g = g && daap_add_string(mlit,"asss","");
-	    g = g && daap_add_string(mlit,"aeCR","");
+	if(song->has_video && (meta == (MetaField_t)-1ll ||
+			       wantsMeta(meta, metaSeriesName) ||
+			       wantsMeta(meta, metaEpisodeNumStr) ||
+			       wantsMeta(meta, metaEpisodeSort) ||
+			       wantsMeta(meta, metaSeasonNum) ||
+			       wantsMeta(meta, metaSortSeriesName))) {
+	    if(has_tv) {
+		char ep_num[16];
+		snprintf(ep_num, sizeof(ep_num), "%d", tv_episode);
+		if(wantsMeta(meta, metaSeriesName))
+		    g = g && daap_add_string(mlit,"aeSN",tv_show);
+		if(wantsMeta(meta, metaEpisodeNumStr))
+		    g = g && daap_add_string(mlit,"aeEN",ep_num);
+		if(wantsMeta(meta, metaEpisodeSort))
+		    g = g && daap_add_int(mlit,"aeES",tv_episode);
+		if(wantsMeta(meta, metaSeasonNum))
+		    g = g && daap_add_int(mlit,"aeSU",tv_season);
+		if(wantsMeta(meta, metaSortSeriesName))
+		    g = g && daap_add_string(mlit,"asss",(char *)daap_skip_article(tv_show));
+		if(meta == (MetaField_t)-1ll)
+		    g = g && daap_add_string(mlit,"aeCR","");
+	    } else if(meta == (MetaField_t)-1ll) {
+		g = g && daap_add_string(mlit,"aeSN","");
+		g = g && daap_add_string(mlit,"aeEN","");
+		g = g && daap_add_int(mlit,"aeES",0);
+		g = g && daap_add_int(mlit,"aeSU",0);
+		g = g && daap_add_string(mlit,"asss","");
+		g = g && daap_add_string(mlit,"aeCR","");
+	    }
 	}
 
 	if(song->bpm && (wantsMeta(meta, metaSongBPM)))
@@ -740,8 +921,12 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 	if(wantsMeta(meta, metaSongDescription))
 	    g = g && daap_add_string(mlit, "asdt",song->description);
 
-	if(wantsMeta(meta, metaItemName))
-	    g = g && daap_add_string(mlit,"minm",song->title); /* descr */
+	if(wantsMeta(meta, metaItemName)) {
+	    if(has_tv && tv_ep_title[0] && song->title && song->fname && !strcmp(song->title, song->fname))
+		g = g && daap_add_string(mlit,"minm",tv_ep_title);
+	    else
+		g = g && daap_add_string(mlit,"minm",song->title); /* descr */
+	}
 
 	// mper (long)
 	// g = g && daap_add_char(mlit,"asdb",0); /* disabled */
