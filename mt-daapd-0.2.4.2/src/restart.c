@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/time.h>
@@ -158,22 +159,30 @@ int copyfile(int fromfd, int tofd) {
 }
 
 off_t copyfile_len(int fromfd, int tofd, off_t maxbytes) {
-    char buf[16384];
+    char sbuf[16384];
+    char *hbuf = (char *)malloc(65536);
+    char *buf = hbuf ? hbuf : sbuf;
+    size_t bufsize = hbuf ? 65536 : sizeof(sbuf);
     off_t remaining = maxbytes;
     off_t totalbytes = 0;
 
     while (remaining > 0) {
-	size_t chunk = (remaining > (off_t)sizeof(buf)) ? sizeof(buf) : (size_t)remaining;
+	size_t chunk = (remaining > (off_t)bufsize) ? bufsize : (size_t)remaining;
 	ssize_t nread = r_read(fromfd, buf, chunk);
-	if (nread < 0)
+	if (nread < 0) {
+	    if (hbuf) free(hbuf);
 	    return -1;
+	}
 	if (nread == 0)
 	    break;
-	if (r_write(tofd, buf, (size_t)nread) < 0)
+	if (r_write(tofd, buf, (size_t)nread) < 0) {
+	    if (hbuf) free(hbuf);
 	    return -1;
+	}
 	totalbytes += nread;
 	remaining -= nread;
     }
+    if (hbuf) free(hbuf);
     return totalbytes;
 }
 

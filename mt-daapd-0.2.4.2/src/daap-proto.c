@@ -334,50 +334,81 @@ DAAP_BLOCK *daap_add_empty(DAAP_BLOCK *parent, char *tag) {
 }
 
 /*
- * daap_serialmem
- *
- * Serialize a daap tree to a fd;
+ * Buffered writer for uncompressed DAAP serialization.
+ * Heap-allocated to stay well within musl's default thread stack size.
  */
-int daap_serialize(DAAP_BLOCK *root, int fd, GZIP_STREAM *gz) {
+#define DAAP_WBUF_SIZE 32768
+
+typedef struct {
+    int fd;
+    char *buf;
+    size_t cap;
+    size_t used;
+} DAAP_WBUF;
+
+static int daap_wbuf_flush(DAAP_WBUF *wb) {
+    if(!wb->used)
+        return 0;
+    if(r_write(wb->fd, wb->buf, wb->used) != (ssize_t)wb->used)
+        return -1;
+    wb->used = 0;
+    return 0;
+}
+
+static int daap_wbuf_write(DAAP_WBUF *wb, const void *src, size_t len) {
+    if(len == 0)
+        return 0;
+    if(!wb->buf)
+        return (r_write(wb->fd, (void *)src, len) == (ssize_t)len) ? 0 : -1;
+    if(len >= wb->cap) {
+        if(daap_wbuf_flush(wb))
+            return -1;
+        return (r_write(wb->fd, (void *)src, len) == (ssize_t)len) ? 0 : -1;
+    }
+    if(wb->used + len > wb->cap) {
+        if(daap_wbuf_flush(wb))
+            return -1;
+    }
+    memcpy(wb->buf + wb->used, src, len);
+    wb->used += len;
+    return 0;
+}
+
+static int daap_serialize_inner(DAAP_BLOCK *root, DAAP_WBUF *wb, GZIP_STREAM *gz) {
     char size[4];
 
     while(root) {
-	if (gz == NULL)
-	    r_write(fd,root->tag,4);
-	else
-	    gzip_write(gz,root->tag,4);
+	if (gz == NULL) {
+	    if(daap_wbuf_write(wb, root->tag, 4))
+		return -1;
+	} else {
+	    gzip_write(gz, root->tag, 4);
+	}
 
 	size[0] = (root->reported_size >> 24) & 0xFF;
 	size[1] = (root->reported_size >> 16) & 0xFF;
 	size[2] = (root->reported_size >> 8 ) & 0xFF;
 	size[3] = (root->reported_size) & 0xFF;
       
-	if (gz == NULL)
-	    r_write(fd,&size,4);
-	else
-	    gzip_write(gz,&size,4);
+	if (gz == NULL) {
+	    if(daap_wbuf_write(wb, size, 4))
+		return -1;
+	} else {
+	    gzip_write(gz, &size, 4);
+	}
 	
 	if(root->size) {
-	    if(root->free) {
-		if (gz == NULL) {
-		    r_write(fd,root->value,root->size);
-		}
-		else {
-		    gzip_write(gz,root->value,root->size);
-		}
-	    }
-	    else {
-		if (gz == NULL) {
-		    r_write(fd,root->svalue,root->size);
-		}
-		else {
-		    gzip_write(gz,root->svalue,root->size);
-		}
+	    const void *val = root->free ? (const void *)root->value : (const void *)root->svalue;
+	    if (gz == NULL) {
+		if(daap_wbuf_write(wb, val, root->size))
+		    return -1;
+	    } else {
+		gzip_write(gz, (void *)val, root->size);
 	    }
 	}
     
 	if(root->children) {
-	    if(daap_serialize(root->children,fd,gz))
+	    if(daap_serialize_inner(root->children, wb, gz))
 		return -1;
 	}
 
@@ -385,6 +416,34 @@ int daap_serialize(DAAP_BLOCK *root, int fd, GZIP_STREAM *gz) {
     }
     
     return 0;
+}
+
+/*
+ * daap_serialmem
+ *
+ * Serialize a daap tree to a fd;
+ */
+int daap_serialize(DAAP_BLOCK *root, int fd, GZIP_STREAM *gz) {
+    DAAP_WBUF wb;
+    int rc;
+
+    if(gz != NULL)
+	return daap_serialize_inner(root, NULL, gz);
+
+    wb.fd = fd;
+    wb.cap = DAAP_WBUF_SIZE;
+    wb.used = 0;
+    wb.buf = (char *)malloc(wb.cap);
+    if(!wb.buf)
+	wb.cap = 0;
+
+    rc = daap_serialize_inner(root, &wb, NULL);
+    if(rc == 0 && wb.buf)
+	rc = daap_wbuf_flush(&wb);
+
+    if(wb.buf)
+	free(wb.buf);
+    return rc;
 }
 
 /*

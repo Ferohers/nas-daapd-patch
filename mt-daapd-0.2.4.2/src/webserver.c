@@ -40,6 +40,8 @@
 #include <sys/param.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #include "err.h"
 #include "webserver.h"
@@ -758,6 +760,11 @@ void *ws_dispatcher(void *arg) {
     DPRINTF(E_DBG,L_WS,"Thread %d: Entering ws_dispatcher (Connection from %s)\n",
             pwsc->threadno, pwsc->hostname);
 
+    {
+        int nodelay = 1;
+        setsockopt(pwsc->fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    }
+
     while(!connection_done) {
         /* Now, get the request from the other end
          * and decide where to dispatch it
@@ -986,7 +993,9 @@ void ws_homesharing_bypass(WS_CONNINFO *pwsc) {
     int body_len = 0;
     const char *ctype = "application/octet-stream";
     char *clen = ws_getarg(&pwsc->request_headers,"Content-Length");
+    char *te = ws_getarg(&pwsc->request_headers,"Transfer-Encoding");
     int req_len = clen ? atoi(clen) : 0;
+    int client_wants_close = ws_testarg(&pwsc->request_headers,"connection","close");
     int keepalive = 0;
     unsigned char reqbuf[2048];
     int stored = 0;
@@ -996,6 +1005,10 @@ void ws_homesharing_bypass(WS_CONNINFO *pwsc) {
     if(!strcasecmp(pwsc->uri,"/home-share-verify")) {
         status = 204;
         reason = "No Content";
+        if(req_len == 0 && !te && !client_wants_close) {
+            keepalive = 1;
+            pwsc->close = 0;
+        }
     } else if(!strcasecmp(pwsc->uri,"/fp-setup")) {
         if(req_len > 0 && req_len <= 65536) {
             /* Consume the body and keep the connection, as the Mac does:
@@ -1017,8 +1030,10 @@ void ws_homesharing_bypass(WS_CONNINFO *pwsc) {
                 }
                 remaining -= got;
             }
-            if(keepalive) {
+            if(keepalive && !client_wants_close) {
                 pwsc->close = 0;
+            } else {
+                keepalive = 0;
             }
         }
         if(req_len == 16 && stored >= 15) {
@@ -1038,15 +1053,23 @@ void ws_homesharing_bypass(WS_CONNINFO *pwsc) {
         /* Guest share: no authorized DSIDs (fp_auth has an empty list). */
         body = fp_auth; body_len = sizeof(fp_auth);
         ctype = "application/x-dmap-tagged";
+        if(req_len == 0 && !te && !client_wants_close) {
+            keepalive = 1;
+            pwsc->close = 0;
+        }
     } else if(!strcasecmp(pwsc->uri,"/get-authorized-account-token")) {
         /* Guest share: status only, no DSID and no account token. */
         body = fp_token; body_len = sizeof(fp_token);
         ctype = "application/x-dmap-tagged";
+        if(req_len == 0 && !te && !client_wants_close) {
+            keepalive = 1;
+            pwsc->close = 0;
+        }
     }
     DPRINTF(E_WARN,L_WS,"Thread %d: Home Sharing bypass: %s -> %d (%d bytes) clen=%s te=%s\n",
             pwsc->threadno,pwsc->uri,status,body_len,
             clen ? clen : "NULL",
-            ws_getarg(&pwsc->request_headers,"Transfer-Encoding") ? ws_getarg(&pwsc->request_headers,"Transfer-Encoding") : "NULL");
+            te ? te : "NULL");
     ws_addresponseheader(pwsc,"Connection",keepalive ? "keep-alive" : "close");
     ws_addresponseheader(pwsc,"Cache-Control","no-store");
     if(body) {

@@ -385,6 +385,7 @@ static void serve_item_artwork(WS_CONNINFO *pwsc, unsigned long int item_id) {
 
     ws_addresponseheader(pwsc, "Content-Type", "%s", detect_image_mime(img, img_len));
     ws_addresponseheader(pwsc, "Content-Length", "%lu", (unsigned long)img_len);
+    ws_addresponseheader(pwsc, "Cache-Control", "public, max-age=86400");
     ws_writefd(pwsc, "HTTP/1.1 200 OK\r\n");
     ws_emitheaders(pwsc);
 
