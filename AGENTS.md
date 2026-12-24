@@ -48,6 +48,12 @@ a diagnostic/capture tool.
 - Leaked Mac sessions (logins without Mac `/logout`) exhaust the Mac's limit:
   new logins get `503` body `100`. Recover by `GET /logout?session-id=<id>` on
   `127.0.0.1:3689` for each leaked id (ids are in old proxy logs) or waiting for expiry.
+- **iOS Music `4026.210.3` album artwork on `Recently Added` / `Albums` (proven Apple bug, don't chase):**
+  Even against the real macOS Home Sharing server (`Altan Duman's Library`), iPhone Music shows grey music
+  notes on `Recently Added` and sends `GET /databases/<id>/items/0/extra_data/artwork?mw=4294967295&mh=4294967295`
+  (real Mac replies `400`; our NAS replies `204`). Injecting `mper`, `mcti`, `asdk`, `aeMK`, `ased`, `asac`,
+  and `aeCS` did not change it. Real album covers only load via `items/<id>/extra_data/artwork` during playback.
+  Returning a solid PNG for `items/0` paints every tile that same color — keep `items/0` returning `204`.
 
 ## Relay (diagnostic only — needs Mac on)
 `out/lab/fp-proxy.py` / saved copy `tests/fp-proxy.py` + `tests/phone-relay.sh`:

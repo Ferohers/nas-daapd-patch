@@ -2081,6 +2081,50 @@ int scan_get_mp3fileinfo(char *file, MP3FILE *pmp3) {
  *
  * @param song MP3FILE of the file to build composite tags for
  */
+/* Match whole parent directory segments (case-insensitive) to infer video category
+ * when the MP4 stik atom is not explicitly set. */
+static int folder_media_kind(const char *path)
+{
+    const char *p = path;
+    if(!path)
+	return 0;
+
+    while(*p) {
+	const char *seg_start;
+	const char *seg_end;
+	size_t len;
+	char seg[64];
+
+	while(*p == '/') p++;
+	if(!*p) break;
+	seg_start = p;
+	seg_end = strchr(p, '/');
+	if(!seg_end)
+	    break; /* skip filename itself */
+	len = (size_t)(seg_end - seg_start);
+	if(len > 0 && len < sizeof(seg)) {
+	    memcpy(seg, seg_start, len);
+	    seg[len] = '\0';
+	    if(!strcasecmp(seg, "tv-series") || !strcasecmp(seg, "tv series") ||
+	       !strcasecmp(seg, "tv-shows")  || !strcasecmp(seg, "tv shows")  ||
+	       !strcasecmp(seg, "tvshows")   || !strcasecmp(seg, "series")    ||
+	       !strcasecmp(seg, "tv"))
+		return 64; /* TV Show */
+	    if(!strcasecmp(seg, "music-videos") || !strcasecmp(seg, "music videos") ||
+	       !strcasecmp(seg, "musicvideos")  || !strcasecmp(seg, "clips"))
+		return 32; /* Music Video */
+	    if(!strcasecmp(seg, "home-videos") || !strcasecmp(seg, "home videos") ||
+	       !strcasecmp(seg, "homevideos")  || !strcasecmp(seg, "family"))
+		return 1024; /* Home Video */
+	    if(!strcasecmp(seg, "movies") || !strcasecmp(seg, "movie") ||
+	       !strcasecmp(seg, "films")  || !strcasecmp(seg, "film"))
+		return 2; /* Movie */
+	}
+	p = seg_end + 1;
+    }
+    return 0;
+}
+
 void make_composite_tags(MP3FILE *song)
 {
     int len;
@@ -2138,13 +2182,16 @@ void make_composite_tags(MP3FILE *song)
     if(song->media_kind == 0) {
 	if(song->has_video) {
 	    if(song->mp4_stik == 6) {
-		song->media_kind = 32;      /* Music Video */
+		song->media_kind = 32;      /* Music Video (explicit tag) */
 	    } else if(song->mp4_stik == 10) {
-		song->media_kind = 64;      /* TV Show */
+		song->media_kind = 64;      /* TV Show (explicit tag) */
 	    } else if(song->mp4_stik == 14) {
-		song->media_kind = 1024;    /* Home Video */
+		song->media_kind = 1024;    /* Home Video (explicit tag) */
+	    } else if(song->mp4_stik == 9) {
+		song->media_kind = 2;       /* Movie (explicit tag) */
 	    } else {
-		song->media_kind = 2;       /* Movie (default for untagged video) */
+		int fk = folder_media_kind(song->path);
+		song->media_kind = fk ? fk : 2; /* Folder rule, else Movie */
 	    }
 	} else {
 	    song->media_kind = 1;           /* Music */

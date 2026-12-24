@@ -141,6 +141,55 @@ ffmpeg -i input.mp4 -i subs.srt -c copy -c:s mov_text -movflags +faststart outpu
 
 ---
 
+## Poster / Cover Art (Optional)
+
+You **do not** have to add a poster — if a video has no artwork, the NAS automatically generates a clean **2:3 title card** showing the video's cleaned name, category badge (**MOVIE** / **TV SHOW** / **MUSIC VIDEO** / **HOME VIDEO**), duration, and HD/codec badge so every tile is readable right away in the TV app.
+
+If you want real posters to appear on the tiles instead:
+
+1. **Quick sidecar image (no tools needed):** save a JPEG or PNG with the **same base name** next to the video (e.g., `Spider-Man.jpg` next to `Spider-Man.mp4`). Supports `.jpg`, `.jpeg`, `.png` (up to 8 MB).
+2. **Helper script (recommended — zero re-encoding):**
+   ```bash
+   python3 tools/tag-video.py "Spider-Man.mp4" --poster poster.jpg --type movie
+   python3 tools/tag-video.py "Paradise.S01E01.mp4" --type tv --show "Paradise" --season 1 --episode 1
+   python3 tools/tag-video.py "Vacation.mp4"   # auto-detects type from folder & grabs a frame if ffmpeg is installed
+   ```
+   - Uses `ffmpeg` (if installed on your Mac) with `-c copy -movflags +faststart` to embed the poster and category tag without re-encoding.
+   - Without `ffmpeg`, it saves the sidecar `<video>.jpg` / `.png` right next to the file.
+   - Add `--in-place` to replace the original file (otherwise it writes `*.tagged.mp4`).
+3. **Or folder-level cover** (for folders holding a single movie/series):
+   `cover.jpg`, `folder.jpg`, `Cover.jpg`, `Folder.jpg`, `front.jpg`, `album.jpg`, `cover.png`, `folder.png` (up to 8 MB).
+
+Priority order: **embedded poster (`covr`) → per-file sidecar (`Movie.jpg`) → folder cover (`cover.jpg`) → auto-generated title card**.
+
+---
+
+## Choosing a Category: Folders (Easiest) or Tags
+
+The **easiest** way is to put untagged `.mp4` / `.m4v` / `.mov` files inside named folders under `Public`:
+
+| Folder name (case-insensitive) | Where it appears |
+| :--- | :--- |
+| `Movies/` (or `Movie/`, `Films/`) | TV app → **Movies** |
+| `TV-Series/` (or `TV Series/`, `TV-Shows/`, `TV Shows/`, `Series/`, `TV/`) | TV app → **TV Shows** |
+| `Music-Videos/` (or `Music Videos/`, `Clips/`) | Music app → **Music Videos** |
+| `Home-Videos/` (or `Home Videos/`, `Family/`) | TV app → **Movies** |
+
+*(Untagged files outside those folders default to **Movies**.)*
+
+If a file already has an explicit MP4 `stik` (Media Kind) tag (set by `tools/tag-video.py`, **Subler**, or **MetaZ**), the tag takes priority over the folder name:
+
+| Media Kind | `stik` value | Where it appears |
+| :--- | :--- | :--- |
+| **Movie** | `9` | TV app → **Movies** |
+| **Home Video** | `14` | TV app → **Movies** |
+| **TV Show** | `10` | TV app → **TV Shows** |
+| **Music Video** | `6` | Music app → **Music Videos** |
+
+After adding, moving, or re-tagging videos on the NAS, click **Re-index** so the library refreshes.
+
+---
+
 ## Checklist Before Copying to the NAS
 
 - [ ] File ends in **`.mp4`** or **`.m4v`**.

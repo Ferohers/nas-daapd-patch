@@ -77,6 +77,7 @@
 #include "daap.h"
 #include "daap-proto.h"
 #include "err.h"
+#include "title-card.h"
 #include "mp3-scanner.h"
 #include "webserver.h"
 #include "playlist.h"
@@ -310,17 +311,62 @@ static unsigned char *extract_aac_artwork(const char *path, size_t *out_len) {
     return res;
 }
 
+static unsigned char *read_artwork_file(const char *path, size_t *out_len) {
+    struct stat st;
+    FILE *fp;
+    unsigned char *buf;
+
+    if(stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+       st.st_size <= 16 || st.st_size > 8 * 1024 * 1024)
+        return NULL;
+
+    fp = fopen(path, "rb");
+    if(!fp)
+        return NULL;
+
+    buf = (unsigned char *)malloc((size_t)st.st_size);
+    if(buf && fread(buf, 1, (size_t)st.st_size, fp) == (size_t)st.st_size) {
+        fclose(fp);
+        *out_len = (size_t)st.st_size;
+        return buf;
+    }
+    if(buf) free(buf);
+    fclose(fp);
+    return NULL;
+}
+
 static unsigned char *extract_folder_artwork(const char *song_path, size_t *out_len) {
+    static const char *sidecar_exts[] = { ".jpg", ".jpeg", ".png", ".JPG", ".PNG", NULL };
     static const char *names[] = {
         "cover.jpg", "folder.jpg", "Cover.jpg", "Folder.jpg",
         "front.jpg", "album.jpg", "cover.png", "folder.png", NULL
     };
+    char base[PATH_MAX];
     char dir[PATH_MAX];
     char candidate[PATH_MAX];
     char *slash;
+    char *dot;
     int i;
+    unsigned char *buf;
 
     *out_len = 0;
+
+    /* 1. Per-file sidecar poster next to the media file (e.g. Movie.jpg for Movie.mp4) */
+    strncpy(base, song_path, sizeof(base) - 1);
+    base[sizeof(base) - 1] = '\0';
+    slash = strrchr(base, '/');
+    dot = strrchr(base, '.');
+    if(dot && (!slash || dot > slash)) {
+        *dot = '\0';
+        for(i = 0; sidecar_exts[i]; i++) {
+            snprintf(candidate, sizeof(candidate), "%s%s", base, sidecar_exts[i]);
+            buf = read_artwork_file(candidate, out_len);
+            if(buf)
+                return buf;
+        }
+    }
+
+    /* 2. Folder-level cover image */
     strncpy(dir, song_path, sizeof(dir) - 1);
     dir[sizeof(dir) - 1] = '\0';
     slash = strrchr(dir, '/');
@@ -329,43 +375,26 @@ static unsigned char *extract_folder_artwork(const char *song_path, size_t *out_
     *slash = '\0';
 
     for(i = 0; names[i]; i++) {
-        struct stat st;
         snprintf(candidate, sizeof(candidate), "%s/%s", dir, names[i]);
-        if(stat(candidate, &st) == 0 && S_ISREG(st.st_mode) &&
-           st.st_size > 16 && st.st_size <= 8 * 1024 * 1024) {
-            FILE *fp = fopen(candidate, "rb");
-            if(fp) {
-                unsigned char *buf = (unsigned char *)malloc((size_t)st.st_size);
-                if(buf) {
-                    if(fread(buf, 1, (size_t)st.st_size, fp) == (size_t)st.st_size) {
-                        fclose(fp);
-                        *out_len = (size_t)st.st_size;
-                        return buf;
-                    }
-                    free(buf);
-                }
-                fclose(fp);
-            }
-        }
+        buf = read_artwork_file(candidate, out_len);
+        if(buf)
+            return buf;
     }
     return NULL;
 }
-
-static const unsigned char k_video_placeholder_png[] = {
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
-    0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xd0, 0xd2, 0xd2, 0x03,
-    0x00, 0x01, 0x04, 0x00, 0x83, 0x9e, 0x29, 0x53, 0xf0, 0x00, 0x00, 0x00,
-    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
-};
 
 static void serve_item_artwork(WS_CONNINFO *pwsc, unsigned long int item_id) {
     MP3FILE *pmp3;
     unsigned char *img = NULL;
     size_t img_len = 0;
     int is_video = 0;
+    int media_kind = 0;
+    int song_length = 0;
+    int is_hd = 0;
+    unsigned int video_codec = 0;
+    char title_buf[256];
 
+    title_buf[0] = '\0';
     pmp3 = db_find(item_id);
     if(!pmp3) {
         ws_returnerror(pwsc, 204, "No Content");
@@ -373,6 +402,17 @@ static void serve_item_artwork(WS_CONNINFO *pwsc, unsigned long int item_id) {
     }
 
     is_video = pmp3->has_video;
+    media_kind = pmp3->media_kind;
+    song_length = pmp3->song_length;
+    is_hd = pmp3->is_hd_video;
+    video_codec = pmp3->video_codec;
+    if(pmp3->title && *pmp3->title) {
+        strncpy(title_buf, pmp3->title, sizeof(title_buf) - 1);
+        title_buf[sizeof(title_buf) - 1] = '\0';
+    } else if(pmp3->fname && *pmp3->fname) {
+        strncpy(title_buf, pmp3->fname, sizeof(title_buf) - 1);
+        title_buf[sizeof(title_buf) - 1] = '\0';
+    }
 
     if(pmp3->path && pmp3->type) {
         if(!strcasecmp(pmp3->type, "mp3")) {
@@ -395,17 +435,23 @@ static void serve_item_artwork(WS_CONNINFO *pwsc, unsigned long int item_id) {
     if(!img || img_len == 0) {
         if(img) free(img);
         if(is_video) {
-            /* TV.app refuses to display video tiles if artwork returns 204 */
+            /* Generate a crisp 2:3 title card PNG so TV.app shows every video with title & badge */
+            img = tc_generate_video_poster(title_buf, media_kind, song_length,
+                                           is_hd, video_codec, &img_len);
+            if(!img || img_len == 0) {
+                if(img) free(img);
+                ws_returnerror(pwsc, 204, "No Content");
+                return;
+            }
             ws_addresponseheader(pwsc, "Content-Type", "image/png");
-            ws_addresponseheader(pwsc, "Content-Length", "%lu",
-                                 (unsigned long)sizeof(k_video_placeholder_png));
+            ws_addresponseheader(pwsc, "Content-Length", "%lu", (unsigned long)img_len);
             ws_addresponseheader(pwsc, "Cache-Control", "public, max-age=3600");
             ws_writefd(pwsc, "HTTP/1.1 200 OK\r\n");
             ws_emitheaders(pwsc);
             if(pwsc->request_type != RT_HEAD) {
-                r_write(pwsc->fd, (unsigned char *)k_video_placeholder_png,
-                        sizeof(k_video_placeholder_png));
+                r_write(pwsc->fd, img, img_len);
             }
+            free(img);
             return;
         }
         ws_returnerror(pwsc, 204, "No Content");
