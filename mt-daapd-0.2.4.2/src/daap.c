@@ -707,7 +707,15 @@ static int daap_parse_tv_info(const MP3FILE *song,
 }
 
 static unsigned int daap_artwork_checksum(const MP3FILE *song) {
-    unsigned int csum = (unsigned int)((song->id * 2654435761U) ^ (unsigned int)song->time_modified);
+    unsigned int csum;
+    if(!song->has_video && song->album && *song->album) {
+	/* Share one aeCS per album so clients deduplicate/cache the album cover
+	 * instead of fetching every track separately during playlist bursts. */
+	unsigned long long aid = daap_album_id(song->album);
+	csum = (unsigned int)((aid ^ (aid >> 32)) ^ 0x414C4231U); /* "ALB1" */
+    } else {
+	csum = (unsigned int)((song->id * 2654435761U) ^ (unsigned int)song->time_modified);
+    }
     if(song->has_video && song->path) {
 	static const char *sidecar_exts[] = { ".jpg", ".jpeg", ".png", ".JPG", ".PNG", NULL };
 	static const char *folder_names[] = {
