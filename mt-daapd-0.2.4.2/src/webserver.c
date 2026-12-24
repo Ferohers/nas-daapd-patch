@@ -972,13 +972,13 @@ void ws_homesharing_bypass(WS_CONNINFO *pwsc) {
     /* iOS Music demands a Home Sharing (FairPlay) setup exchange before it
      * will list a library, then verifies, and only later asks for
      * /databases.  An empty 200 is rejected: the client parses the FPLY
-     * reply to build round two.  Answer round one with the canned challenge
-     * captured from the owner's Mac (fp-canned.h, mode byte echoed), and
-     * construct the round-two reply from the request itself (header plus
-     * request bytes 144..163, the FairPlay SAP m4 echo).  Consume the POST
-     * body on /fp-setup so the connection can stay alive; close on all other
-     * routes where the body is unread.  Log the path and
-     * status only -- never the request body, which may carry credentials.
+     * reply to build round two.  Answer round one with a synthetic challenge
+     * (fp-canned.h, mode byte echoed), and construct the round-two reply
+     * from the request itself (header plus request bytes 144..163, the
+     * FairPlay SAP m4 echo).  Consume the POST body on /fp-setup so the
+     * connection can stay alive; close on all other routes where the body
+     * is unread.  Log the path and status only -- never the request body,
+     * which may carry credentials.
      */
     int status = 200;
     const char *reason = "OK";
@@ -1052,7 +1052,7 @@ void ws_homesharing_bypass(WS_CONNINFO *pwsc) {
     if(body) {
         ws_addresponseheader(pwsc,"Content-Type","%s",ctype);
         ws_addresponseheader(pwsc,"Content-Length","%d",body_len);
-    } else {
+    } else if(status != 204) {
         ws_addresponseheader(pwsc,"Content-Length","0");
     }
     ws_writefd(pwsc,"HTTP/1.1 %d %s\r\n",status,reason);

@@ -192,6 +192,10 @@ def main():
     mod.handle(make_query(enc_name("_airplay._tcp.local")), ("192.168.1.16", 5353), state=state, log_fn=logs.append)
     assert len(logs) == pre_logs
 
+    # 9. Non-ASCII UTF-8 query name formats safely without UnicodeEncodeError
+    fmt = mod._fmt_name([b"Altan\xe2\x80\x99s Mac", b"_home-sharing", b"_tcp", b"local"])
+    assert "Altan" in str(fmt) and "_home-sharing" in str(fmt)
+
     print("ALL wildcard-mdns checks passed!")
 
 

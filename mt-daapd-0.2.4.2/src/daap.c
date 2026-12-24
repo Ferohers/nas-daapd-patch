@@ -381,6 +381,9 @@ MetaField_t encodeMetaRequest(char* meta, MetaDataMap* map)
     char* end;
     MetaDataMap* m;
 
+    if(!meta || !*meta)
+	return (MetaField_t) -1ll;
+
     for(start = meta ; *start ; start = end)
     {
 	int	len;
@@ -392,6 +395,9 @@ MetaField_t encodeMetaRequest(char* meta, MetaDataMap* map)
 
 	if(*end != 0)
 	    end++;
+
+	if(len == 3 && !strncmp(start, "all", 3))
+	    return (MetaField_t) -1ll;
 
 	for(m = map ; m->tag ; ++m)
 	    if(strlen(m->tag) == (size_t)len && !strncmp(m->tag, start, len))

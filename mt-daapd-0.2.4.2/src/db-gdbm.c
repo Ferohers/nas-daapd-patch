@@ -337,7 +337,7 @@ int db_init(void) {
     
     pl_register();
 
-    db_version_no=1;
+    db_version_no=2;
     db_song_count=0;
 
     DPRINTF(E_DBG,L_DB|L_PL,"Building playlists\n");

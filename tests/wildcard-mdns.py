@@ -274,7 +274,11 @@ def rr(name_parts, rtype, rdata, ttl=DNS_TTL, cache_flush=True):
 
 def _fmt_name(parts):
     try:
-        return ".".join(p.decode("utf-8", "replace") for p in parts)
+        raw = b".".join(to_bytes(p) for p in parts)
+        text = raw.decode("utf-8", "replace")
+        if PY3:
+            return text
+        return text.encode("utf-8", "replace")
     except Exception:
         return repr(parts)
 
