@@ -393,6 +393,24 @@ def handle(data, addr, state=None, log_fn=None):
     return resp, dst
 
 
+def _try_join_multicast(s, bind_ip, log_fn=log, quiet=False):
+    try:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(bind_ip))
+    except (socket.error, OSError):
+        pass
+
+    for iface_ip in (bind_ip, "0.0.0.0"):
+        try:
+            mreq = socket.inet_aton(MDNS_ADDR) + socket.inet_aton(iface_ip)
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            log_fn("joined multicast %s on %s" % (MDNS_ADDR, iface_ip))
+            return True
+        except (socket.error, OSError) as e:
+            if not quiet:
+                log_fn("multicast join on %s failed: %s" % (iface_ip, e))
+    return False
+
+
 def _create_socket(bind_ip):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -410,24 +428,11 @@ def _create_socket(bind_ip):
         s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
     except (socket.error, OSError):
         pass
-    try:
-        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(bind_ip))
-    except (socket.error, OSError):
-        pass
 
-    joined = False
-    for iface_ip in (bind_ip, "0.0.0.0"):
-        try:
-            mreq = socket.inet_aton(MDNS_ADDR) + socket.inet_aton(iface_ip)
-            s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            log("joined multicast %s on %s" % (MDNS_ADDR, iface_ip))
-            joined = True
-            break
-        except (socket.error, OSError) as e:
-            log("multicast join on %s failed: %s" % (iface_ip, e))
+    joined = _try_join_multicast(s, bind_ip)
     if not joined:
-        log("WARNING: multicast join failed on all interfaces (unicast queries may still work)")
-    return s
+        log("multicast join deferred; will retry until interface is ready")
+    return s, joined
 
 
 # Backwards-compatible module globals for direct inspection/import.
@@ -448,14 +453,20 @@ def main():
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
-    s = _create_socket(state["ip"])
+    s, joined = _create_socket(state["ip"])
     s.settimeout(1.0)
+    last_join_attempt = time.time()
     log("wildcard responder listening on %d, instance=%s host=%s -> %s:%d (rate=%d/s)" % (
         MDNS_PORT, state["instance_name"], state["hostname_str"],
         state["ip"], state["port"], state["rate_limit"],
     ))
     try:
         while running[0]:
+            if not joined:
+                now = time.time()
+                if now - last_join_attempt >= 2.0:
+                    last_join_attempt = now
+                    joined = _try_join_multicast(s, state["ip"], quiet=True)
             try:
                 data, addr = s.recvfrom(65536)
             except socket.timeout:

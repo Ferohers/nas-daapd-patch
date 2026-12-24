@@ -36,8 +36,9 @@ def check(host, port):
                 body = response.read() if method != "HEAD" else b""
                 if len(body) != blen:
                     raise ValueError(f"Expected {blen} body bytes, got {len(body)}")
-                if response.getheader("Content-Length") != str(blen):
-                    raise ValueError("Unexpected Content-Length header")
+                expected_clen = None if expected == 204 else str(blen)
+                if response.getheader("Content-Length") != expected_clen:
+                    raise ValueError(f"Unexpected Content-Length header: {response.getheader('Content-Length')!r} != {expected_clen!r}")
             if expected == 401 and not response.getheader("WWW-Authenticate"):
                 raise ValueError("Missing admin challenge")
         finally:

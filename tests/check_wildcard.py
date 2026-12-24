@@ -196,6 +196,16 @@ def main():
     fmt = mod._fmt_name([b"Altan\xe2\x80\x99s Mac", b"_home-sharing", b"_tcp", b"local"])
     assert "Altan" in str(fmt) and "_home-sharing" in str(fmt)
 
+    # 10. Deferred multicast join helper returns False cleanly on unavailable iface
+    class _FakeSock(object):
+        def setsockopt(self, level, optname, value):
+            if optname == socket.IP_ADD_MEMBERSHIP:
+                raise OSError(19, "No such device")
+
+    retry_logs = []
+    assert mod._try_join_multicast(_FakeSock(), "192.0.2.1", log_fn=retry_logs.append, quiet=True) is False
+    assert retry_logs == []
+
     print("ALL wildcard-mdns checks passed!")
 
 
