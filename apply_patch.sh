@@ -6,12 +6,16 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 NEW_BIN="${1:-$SCRIPT_DIR/mt-daapd}"
+# Optional: Home Sharing group id (UUID) advertisers the library to iPhone Music.
+# Pass as $2 or HS_GROUP_ID env; empty skips the Home Sharing advertisement.
+HS_GROUP_ID="${HS_GROUP_ID:-${2:-}}"
 
 BACKUP_DIR="/root/daapd_backup_orig"
 MTDAAPD_BIN="/usr/sbin/mt-daapd"
 BONJOUR_ITUNES_PY="/usr/lib/python2.7/site-packages/unicorn/network/bonjour/itunes.py"
 MEDIA_ITUNES_PY="/usr/lib/python2.7/site-packages/unicorn/multimedia/itunes.py"
 DAAP_SERVICE="/etc/avahi/services/daap.service"
+HS_SERVICE="/etc/avahi/services/home-sharing.service"
 MTDAAPD_CONF="/etc/mt-daapd.conf"
 SONGS_GDB="/lacie/var/mt-daapd/songs.gdb"
 
@@ -53,6 +57,9 @@ if [ ! -e "$BACKUP_DIR/daap.service" ]; then
     elif [ -e "$DAAP_SERVICE" ]; then
         cp -p "$DAAP_SERVICE" "$BACKUP_DIR/daap.service"
     fi
+fi
+if [ -e "$HS_SERVICE" ] && [ ! -e "$BACKUP_DIR/home-sharing.service" ]; then
+    cp -p "$HS_SERVICE" "$BACKUP_DIR/home-sharing.service"
 fi
 if [ -e "$SONGS_GDB" ] && [ ! -e "$BACKUP_DIR/songs.gdb" ]; then
     cp -p "$SONGS_GDB" "$BACKUP_DIR/songs.gdb"
@@ -185,6 +192,51 @@ if cs_new != cs:
 else:
     print("Already updated: " + c)
 PYEOF
+
+# 8b. Home Sharing advertisement (iPhone Music picker lists only _home-sharing services)
+if [ -n "$HS_GROUP_ID" ]; then
+    HS_GROUP_ID="$HS_GROUP_ID" "$PYTHON_BIN" - << 'PYEOF'
+import os, re, uuid
+from xml.sax.saxutils import escape
+group = os.environ["HS_GROUP_ID"].strip()
+assert re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", group), "bad Home Sharing group id: %r" % group
+group = str(uuid.UUID(group))
+with open("/etc/avahi/services/daap.service", "r") as f:
+    s = f.read()
+name = re.search(r"<name>([^<]+)</name>", s).group(1)
+port = re.search(r"<port>([^<]+)</port>", s).group(1)
+mid = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s).group(1)
+cid_path = "/root/daapd_backup_orig/home-sharing-client-id"
+if os.path.exists(cid_path):
+    with open(cid_path, "r") as f:
+        cid = f.read().strip()
+else:
+    cid = str(uuid.uuid4())
+    with open(cid_path, "w") as f:
+        f.write(cid + "\n")
+txt = ["txtvers=1", "dmv=131085", "hQ=100", "MID=0x%s%s" % (mid, port),
+       "Version=196621", "iTSh Version=196624", "DvSv=3442", "DvTy=iTunes",
+       "Machine Name=%s" % name, "OSsi=0x186B3", "iCSV=65540", "hG=%s" % group,
+       "Database ID=%s" % mid, "Machine ID=%s" % mid, "hC=%s" % cid]
+records = "\n".join("        <txt-record>%s</txt-record>" % escape(t) for t in txt)
+content = """<?xml version="1.0" standalone='no'?><!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+    <name>%s</name>
+    <service>
+        <type>_home-sharing._tcp</type>
+        <subtype>_%s._home-sharing._tcp</subtype>
+        <port>%s</port>
+%s
+    </service>
+</service-group>
+""" % (escape(name), group, port, records)
+with open("/etc/avahi/services/home-sharing.service", "w") as f:
+    f.write(content)
+print("Wrote /etc/avahi/services/home-sharing.service for %s (group %s)" % (name, group))
+PYEOF
+else
+    echo "No Home Sharing group id given; skipping _home-sharing advertisement (iPhone Music will not list this library)."
+fi
 
 # 9. Start patched mt-daapd
 if command -v ngc >/dev/null 2>&1; then

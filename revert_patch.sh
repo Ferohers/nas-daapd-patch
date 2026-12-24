@@ -8,6 +8,7 @@ MTDAAPD_BIN="/usr/sbin/mt-daapd"
 BONJOUR_ITUNES_PY="/usr/lib/python2.7/site-packages/unicorn/network/bonjour/itunes.py"
 MEDIA_ITUNES_PY="/usr/lib/python2.7/site-packages/unicorn/multimedia/itunes.py"
 DAAP_SERVICE="/etc/avahi/services/daap.service"
+HS_SERVICE="/etc/avahi/services/home-sharing.service"
 MTDAAPD_CONF="/etc/mt-daapd.conf"
 SONGS_GDB="/lacie/var/mt-daapd/songs.gdb"
 
@@ -49,6 +50,11 @@ sleep 1
 [ -e "$BACKUP_DIR/bonjour_itunes.py" ]    && cp -p "$BACKUP_DIR/bonjour_itunes.py" "$BONJOUR_ITUNES_PY" && echo "Restored $BONJOUR_ITUNES_PY"
 [ -e "$BACKUP_DIR/multimedia_itunes.py" ] && cp -p "$BACKUP_DIR/multimedia_itunes.py" "$MEDIA_ITUNES_PY" && echo "Restored $MEDIA_ITUNES_PY"
 [ -e "$BACKUP_DIR/daap.service" ]         && cp -p "$BACKUP_DIR/daap.service" "$DAAP_SERVICE" && echo "Restored $DAAP_SERVICE"
+if [ -e "$BACKUP_DIR/home-sharing.service" ]; then
+    cp -p "$BACKUP_DIR/home-sharing.service" "$HS_SERVICE" && echo "Restored $HS_SERVICE"
+else
+    rm -f "$HS_SERVICE" && echo "Removed $HS_SERVICE"
+fi
 [ -e "$BACKUP_DIR/mt-daapd.conf" ]        && cp -p "$BACKUP_DIR/mt-daapd.conf" "$MTDAAPD_CONF" && echo "Restored $MTDAAPD_CONF"
 
 rm -f "$SONGS_GDB"

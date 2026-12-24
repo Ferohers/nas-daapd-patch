@@ -874,8 +874,13 @@ void *ws_dispatcher(void *arg) {
         DPRINTF(E_DBG,L_WS,"Thread %d: Translated URI: %s\n",pwsc->threadno,
                 pwsc->uri);
 
-        /* now, parse POST args */
-        if((pwsc->request_type == RT_POST) && (ws_getpostvars(pwsc) == -1)) {
+        hdrs=1;
+        handler=ws_findhandler(pwsp,pwsc,&req_handler,&auth_handler,&hdrs);
+
+        /* Home Sharing setup may carry binary data labelled as form data.
+         * Bypass it without decoding or logging the body. */
+        if(pwsc->request_type == RT_POST && req_handler != ws_homesharing_bypass &&
+           ws_getpostvars(pwsc) == -1) {
             DPRINTF(E_LOG,L_WS,"Couldn't process post vars.  Aborting connection\n");
             pwsc->error=0;
             pwsc->close=1; /* force a full close */
@@ -883,10 +888,6 @@ void *ws_dispatcher(void *arg) {
             ws_close(pwsc);
             return NULL;
         }
-
-        hdrs=1;
-
-        handler=ws_findhandler(pwsp,pwsc,&req_handler,&auth_handler,&hdrs);
 
         time(&now);
         DPRINTF(E_DBG,L_WS,"Thread %d: Time is %d seconds after epoch\n",
@@ -964,6 +965,102 @@ void *ws_dispatcher(void *arg) {
     return NULL;
 }
 
+
+#include "fp-canned.h"
+
+void ws_homesharing_bypass(WS_CONNINFO *pwsc) {
+    /* iOS Music demands a Home Sharing (FairPlay) setup exchange before it
+     * will list a library, then verifies, and only later asks for
+     * /databases.  An empty 200 is rejected: the client parses the FPLY
+     * reply to build round two.  Answer round one with the canned challenge
+     * captured from the owner's Mac (fp-canned.h, mode byte echoed), and
+     * construct the round-two reply from the request itself (header plus
+     * request bytes 144..163, the FairPlay SAP m4 echo).  Consume the POST
+     * body on /fp-setup so the connection can stay alive; close on all other
+     * routes where the body is unread.  Log the path and
+     * status only -- never the request body, which may carry credentials.
+     */
+    int status = 200;
+    const char *reason = "OK";
+    const unsigned char *body = NULL;
+    int body_len = 0;
+    const char *ctype = "application/octet-stream";
+    char *clen = ws_getarg(&pwsc->request_headers,"Content-Length");
+    int req_len = clen ? atoi(clen) : 0;
+    int keepalive = 0;
+    unsigned char reqbuf[2048];
+    int stored = 0;
+    unsigned char resp1buf[sizeof(fp_resp1)];
+    unsigned char resp2buf[sizeof(fp_resp2)];
+    pwsc->close=1;
+    if(!strcasecmp(pwsc->uri,"/home-share-verify")) {
+        status = 204;
+        reason = "No Content";
+    } else if(!strcasecmp(pwsc->uri,"/fp-setup")) {
+        if(req_len > 0 && req_len <= 65536) {
+            /* Consume the body and keep the connection, as the Mac does:
+             * login, both setup rounds and verify share one connection. */
+            char tmp[512];
+            int remaining = req_len;
+            keepalive = 1;
+            while(remaining > 0) {
+                int want = remaining > (int)sizeof(tmp) ? (int)sizeof(tmp) : remaining;
+                int got = readtimed(pwsc->fd,tmp,want,30.0);
+                if(got <= 0) {
+                    keepalive = 0;
+                    break;
+                }
+                if(stored < (int)sizeof(reqbuf)) {
+                    int copy = got < (int)sizeof(reqbuf) - stored ? got : (int)sizeof(reqbuf) - stored;
+                    memcpy(reqbuf + stored, tmp, copy);
+                    stored += copy;
+                }
+                remaining -= got;
+            }
+            if(keepalive) {
+                pwsc->close = 0;
+            }
+        }
+        if(req_len == 16 && stored >= 15) {
+            /* Round 1: canned challenge with the request's mode byte echoed
+             * at offset 13, as the Mac's server does. */
+            memcpy(resp1buf, fp_resp1, sizeof(resp1buf));
+            resp1buf[13] = reqbuf[14];
+            body = resp1buf; body_len = sizeof(resp1buf);
+        } else if(req_len > 100 && stored >= 164) {
+            /* Round 2 reply, per the FairPlay SAP construction: the fixed
+             * 12-byte header plus the sender's own bytes 144..163 echoed. */
+            memcpy(resp2buf, fp_resp2, 12);
+            memcpy(resp2buf + 12, reqbuf + 144, 20);
+            body = resp2buf; body_len = sizeof(resp2buf);
+        }
+    } else if(!strcasecmp(pwsc->uri,"/authorized-dsids-update")) {
+        /* Guest share: no authorized DSIDs (fp_auth has an empty list). */
+        body = fp_auth; body_len = sizeof(fp_auth);
+        ctype = "application/x-dmap-tagged";
+    } else if(!strcasecmp(pwsc->uri,"/get-authorized-account-token")) {
+        /* Guest share: status only, no DSID and no account token. */
+        body = fp_token; body_len = sizeof(fp_token);
+        ctype = "application/x-dmap-tagged";
+    }
+    DPRINTF(E_WARN,L_WS,"Thread %d: Home Sharing bypass: %s -> %d (%d bytes) clen=%s te=%s\n",
+            pwsc->threadno,pwsc->uri,status,body_len,
+            clen ? clen : "NULL",
+            ws_getarg(&pwsc->request_headers,"Transfer-Encoding") ? ws_getarg(&pwsc->request_headers,"Transfer-Encoding") : "NULL");
+    ws_addresponseheader(pwsc,"Connection",keepalive ? "keep-alive" : "close");
+    ws_addresponseheader(pwsc,"Cache-Control","no-store");
+    if(body) {
+        ws_addresponseheader(pwsc,"Content-Type","%s",ctype);
+        ws_addresponseheader(pwsc,"Content-Length","%d",body_len);
+    } else {
+        ws_addresponseheader(pwsc,"Content-Length","0");
+    }
+    ws_writefd(pwsc,"HTTP/1.1 %d %s\r\n",status,reason);
+    ws_emitheaders(pwsc);
+    if(body && pwsc->request_type != RT_HEAD) {
+        r_write(pwsc->fd,body,body_len);
+    }
+}
 
 /*
  * ws_writefd

@@ -1156,6 +1156,12 @@ int main(int argc, char *argv[]) {
     }
 
     ws_registerhandler(server, "^.*$",config_handler,config_auth,1);
+    /* Bypass the Home Sharing setup iOS Music insists on before listing
+     * the library; never challenge for admin credentials here. */
+    ws_registerhandler(server, "^/fp-setup$",ws_homesharing_bypass,NULL,0);
+    ws_registerhandler(server, "^/home-share-verify$",ws_homesharing_bypass,NULL,0);
+    ws_registerhandler(server, "^/authorized-dsids-update$",ws_homesharing_bypass,NULL,0);
+    ws_registerhandler(server, "^/get-authorized-account-token$",ws_homesharing_bypass,NULL,0);
     ws_registerhandler(server, "^/server-info$",daap_handler,NULL,0);
     ws_registerhandler(server, "^/content-codes$",daap_handler,NULL,0);
     ws_registerhandler(server,"^/login$",daap_handler,daap_auth,0);

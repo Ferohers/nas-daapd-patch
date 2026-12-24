@@ -25,3 +25,7 @@ ssh -t altan@192.168.1.35 "sudo sh /tmp/apply_patch.sh /tmp/mt-daapd"
 ssh -t altan@192.168.1.35 "sudo sh /tmp/revert_patch.sh"
 ```
 All factory originals are preserved in `/root/daapd_backup_orig/`.
+
+## Test on a Mac before installing on the NAS
+
+[Run the ARMv7 binary in a diskless lab, check DAAP and verify playback](tests/README.md). The lab uses one sample MP3 and leaves the NAS unchanged. iPhone Music now works standalone against the patched daemon (no Mac needed): it requires a Home Sharing advertisement plus constructed FairPlay SAP replies in `mt-daapd` itself — round one is a synthetic challenge with the mode byte echoed, round two echoes request bytes 144–163 per the SAP m4 construction, and the authorized/token calls get guest responses (no account DSID/token involved). Verified playing on iPhone Music against the lab build; `apply_patch.sh` installs the `_home-sharing` advertisement alongside the binary. See [the lab notes](tests/README.md) and `AGENTS.md`.

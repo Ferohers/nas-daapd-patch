@@ -78,6 +78,7 @@ extern int ws_registerhandler(WSHANDLE ws, char *regex,
 			      int addheaders);
 
 /* for handlers */
+extern void ws_homesharing_bypass(WS_CONNINFO *pwsc);
 extern void ws_close(WS_CONNINFO *pwsc);
 extern int ws_returnerror(WS_CONNINFO *pwsc, int error, char *description);
 extern int ws_addresponseheader(WS_CONNINFO *pwsc, char *header, char *fmt, ...);
