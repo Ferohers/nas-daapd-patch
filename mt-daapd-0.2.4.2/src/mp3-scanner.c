@@ -816,7 +816,7 @@ static int mp4_read_box_hdr(FILE *fp, off_t container_end, char type[4], off_t *
 	       ((unsigned long long)ext[2] << 40) | ((unsigned long long)ext[3] << 32) |
 	       ((unsigned long long)ext[4] << 24) | ((unsigned long long)ext[5] << 16) |
 	       ((unsigned long long)ext[6] << 8)  | ((unsigned long long)ext[7]);
-	if(sz64 < 16 || cur + (off_t)sz64 > container_end)
+	if(sz64 < 16 || sz64 > (unsigned long long)(container_end - cur))
 	    return -1;
 	*hdr_size = 16;
 	*box_size = (off_t)sz64;
@@ -825,7 +825,7 @@ static int mp4_read_box_hdr(FILE *fp, off_t container_end, char type[4], off_t *
 	*hdr_size = 8;
 	*box_size = container_end - cur;
 	return (*box_size >= 8) ? 0 : -1;
-    } else if(sz32 < 8 || cur + (off_t)sz32 > container_end) {
+    } else if(sz32 < 8 || (off_t)sz32 > container_end - cur) {
 	return -1;
     }
     *hdr_size = 8;
@@ -1016,7 +1016,11 @@ int scan_get_aactags(char *file, MP3FILE *pmp3) {
 		pmp3->compilation = current_data[16];
 	    } else if (!memcmp(current_atom, "stik", 4)) {
 		if (current_size >= 25 && !memcmp(&current_data[4], "data", 4)) {
-		    pmp3->mp4_stik = (unsigned char)current_data[16];
+		    unsigned int dsz = mp4_be32((const unsigned char *)current_data);
+		    if (dsz == 17)
+			pmp3->mp4_stik = (unsigned char)current_data[16];
+		    else if (dsz == 20 && current_size >= 28)
+			pmp3->mp4_stik = (unsigned char)current_data[19];
 		}
 	    }
 
@@ -1447,7 +1451,7 @@ static void mp4_walk_container(FILE *fp, off_t start, off_t end, int depth, MP3F
 
 	if(!memcmp(type, "sinf", 4) || !memcmp(type, "schm", 4) ||
 	   !memcmp(type, "drmi", 4) || !memcmp(type, "encv", 4) ||
-	   !memcmp(type, "enca", 4)) {
+	   !memcmp(type, "enca", 4) || !memcmp(type, "pssh", 4)) {
 	    *is_drm = 1;
 	    return;
 	} else if(!memcmp(type, "mvhd", 4)) {
@@ -1461,16 +1465,20 @@ static void mp4_walk_container(FILE *fp, off_t start, off_t end, int depth, MP3F
 			unsigned long long mtime = mp4_be64(buf + 12);
 			timescale = mp4_be32(buf + 20);
 			duration = mp4_be64(buf + 24);
-			if(ctime) pmp3->time_added = mac_to_unix_time((int)ctime);
-			if(mtime) pmp3->time_modified = mac_to_unix_time((int)mtime);
+			if(ctime > 2082844800ULL && ctime < 4200000000ULL)
+			    pmp3->time_added = mac_to_unix_time((int)ctime);
+			if(mtime > 2082844800ULL && mtime < 4200000000ULL)
+			    pmp3->time_modified = mac_to_unix_time((int)mtime);
 		    }
 		} else if(buf[0] == 0) {
 		    unsigned int ctime = mp4_be32(buf + 4);
 		    unsigned int mtime = mp4_be32(buf + 8);
 		    timescale = mp4_be32(buf + 12);
 		    duration = mp4_be32(buf + 16);
-		    if(ctime) pmp3->time_added = mac_to_unix_time((int)ctime);
-		    if(mtime) pmp3->time_modified = mac_to_unix_time((int)mtime);
+		    if(ctime > 2082844800U)
+			pmp3->time_added = mac_to_unix_time((int)ctime);
+		    if(mtime > 2082844800U)
+			pmp3->time_modified = mac_to_unix_time((int)mtime);
 		}
 		if(timescale > 0 && duration > 0) {
 		    unsigned long long ms = (duration * 1000ULL) / timescale;

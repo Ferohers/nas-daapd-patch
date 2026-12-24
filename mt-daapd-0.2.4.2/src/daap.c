@@ -132,7 +132,7 @@ DAAP_ITEMS taglist[] = {
 	{ 0x0C, "apso", "daap.playlistsongs" },
 	{ 0x0C, "arsv", "daap.resolve" },
 	{ 0x0C, "arif", "daap.resolveinfo" },
-	{ 0x01, "aeNV", "com.apple.itunes.norm-volume" },
+	{ 0x05, "aeNV", "com.apple.itunes.norm-volume" },
 	{ 0x01, "aeSP", "com.apple.itunes.smart-playlist" },
 	{ 0x01, "aePS", "com.apple.itunes.special-playlist" },
 	{ 0x01, "aeHV", "com.apple.itunes.has-video" },
