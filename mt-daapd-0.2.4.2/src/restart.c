@@ -40,6 +40,9 @@
 #include <sys/select.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/sendfile.h>
+#endif
 #include "err.h"
 #include "restart.h"
 #define BLKSIZE PIPE_BUF
@@ -160,11 +163,36 @@ int copyfile(int fromfd, int tofd) {
 
 off_t copyfile_len(int fromfd, int tofd, off_t maxbytes) {
     char sbuf[16384];
-    char *hbuf = (char *)malloc(65536);
-    char *buf = hbuf ? hbuf : sbuf;
-    size_t bufsize = hbuf ? 65536 : sizeof(sbuf);
+    char *hbuf;
+    char *buf;
+    size_t bufsize;
     off_t remaining = maxbytes;
     off_t totalbytes = 0;
+
+#ifdef __linux__
+    while (remaining > 0) {
+	size_t chunk = (remaining > (off_t)(1024 * 1024)) ? (size_t)(1024 * 1024) : (size_t)remaining;
+	ssize_t nsent = sendfile(tofd, fromfd, NULL, chunk);
+	if (nsent > 0) {
+	    totalbytes += nsent;
+	    remaining -= nsent;
+	    continue;
+	}
+	if (nsent == 0)
+	    return totalbytes;
+	if (errno == EINTR)
+	    continue;
+	if (totalbytes == 0 && (errno == EINVAL || errno == ENOSYS || errno == EXDEV))
+	    break; /* fall back to userspace copy */
+	return -1;
+    }
+    if (remaining == 0)
+	return totalbytes;
+#endif
+
+    hbuf = (char *)malloc(65536);
+    buf = hbuf ? hbuf : sbuf;
+    bufsize = hbuf ? 65536 : sizeof(sbuf);
 
     while (remaining > 0) {
 	size_t chunk = (remaining > (off_t)bufsize) ? bufsize : (size_t)remaining;

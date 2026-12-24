@@ -255,6 +255,18 @@ if os.path.exists(c):
     with open(c, "r") as f:
         cs = f.read()
     cs_new = re.sub(r"^process_m3u\s+0\b", "process_m3u 1", cs, flags=re.M)
+    m_ext = re.search(r"^(extensions\s+)(.+)$", cs_new, flags=re.M)
+    if m_ext:
+        exts = [e.strip() for e in m_ext.group(2).split(",") if e.strip()]
+        lower = set([e.lower() for e in exts])
+        changed_ext = False
+        for req_ext in (".mp4", ".m4v", ".mov"):
+            if req_ext not in lower:
+                exts.append(req_ext)
+                lower.add(req_ext)
+                changed_ext = True
+        if changed_ext:
+            cs_new = cs_new[:m_ext.start(2)] + ",".join(exts) + cs_new[m_ext.end(2):]
     if cs_new != cs:
         with open(c, "w") as f:
             f.write(cs_new)

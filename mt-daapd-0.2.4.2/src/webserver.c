@@ -426,8 +426,17 @@ void *ws_mainthread(void *arg) {
          * the request
          */
 
-        /* don't really care if it locks or not */
+        /* Cap concurrent threads to prevent memory/CPU exhaustion on low-RAM NAS */
         ws_lock_unsafe();
+        if (pwsp->dispatch_threads >= 32) {
+            static const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            ws_unlock_unsafe();
+            r_write(fd, (void *)busy, sizeof(busy) - 1);
+            r_close(fd);
+            free(pwsc->hostname);
+            free(pwsc);
+            continue;
+        }
         pwsc->threadno=pwsp->threadno;
         pwsp->threadno++;
         ws_unlock_unsafe();

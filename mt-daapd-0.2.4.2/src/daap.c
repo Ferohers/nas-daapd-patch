@@ -618,8 +618,11 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 	if(song->samplerate && (wantsMeta(meta, metaSongSampleRate)))
 	    g = g && daap_add_int(mlit,"assr",song->samplerate); /* samp rate */
 		    
-	if(song->file_size && (wantsMeta(meta, metaSongSize)))
-	    g = g && daap_add_int(mlit,"assz",(int)((unsigned long long)song->file_size & 0xFFFFFFFFULL)); /* Size! */
+	if(song->file_size && (wantsMeta(meta, metaSongSize))) {
+	    unsigned int sz32 = ((unsigned long long)song->file_size > 0xFFFFFFFFULL)
+		? 0xFFFFFFFFU : (unsigned int)song->file_size;
+	    g = g && daap_add_int(mlit,"assz",(int)sz32); /* Size (clamped at 4 GiB-1; use asls for >4 GiB) */
+	}
 
 	if(song->file_size && (wantsMeta(meta, metaSongLongSize)))
 	    g = g && daap_add_long(mlit,"asls",
@@ -668,6 +671,9 @@ DAAP_BLOCK *daap_response_update(int fd, int clientver) {
     int result;
 
     DPRINTF(E_DBG,L_DAAP,"Preparing to send update response\n");
+
+    if(fd < 0 || fd >= FD_SETSIZE)
+	return NULL;
 
     while(clientver == db_version()) {
 	FD_ZERO(&rset);

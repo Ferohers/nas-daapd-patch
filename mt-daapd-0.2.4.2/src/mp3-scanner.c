@@ -1489,7 +1489,8 @@ static void mp4_walk_container(FILE *fp, off_t start, off_t end, int depth, MP3F
 	    if(body + 8 <= cur + bsize)
 		mp4_walk_container(fp, body + 8, cur + bsize, depth + 1, pmp3, is_drm);
 	} else if(!memcmp(type, "avc1", 4) || !memcmp(type, "avc3", 4) ||
-		  !memcmp(type, "hvc1", 4) || !memcmp(type, "mp4v", 4)) {
+		  !memcmp(type, "hvc1", 4) || !memcmp(type, "dvh1", 4) ||
+		  !memcmp(type, "mp4v", 4)) {
 	    unsigned char vbuf[28];
 	    unsigned int fourcc = mp4_be32((const unsigned char *)type);
 	    pmp3->has_video = 1;

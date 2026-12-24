@@ -367,6 +367,8 @@ static void serve_item_artwork(WS_CONNINFO *pwsc, unsigned long int item_id) {
             img = extract_mp3_artwork(pmp3->path, &img_len);
         } else if(!strcasecmp(pmp3->type, "m4a") ||
                   !strcasecmp(pmp3->type, "m4p") ||
+                  !strcasecmp(pmp3->type, "m4v") ||
+                  !strcasecmp(pmp3->type, "mov") ||
                   !strcasecmp(pmp3->type, "mp4")) {
             img = extract_aac_artwork(pmp3->path, &img_len);
         }
