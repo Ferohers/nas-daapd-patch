@@ -141,6 +141,7 @@ DAAP_ITEMS taglist[] = {
 	{ 0x05, "aeMk", "com.apple.itunes.extended-media-kind" },
 	{ 0x07, "asls", "daap.songlongsize" },
 	{ 0x05, "asvc", "daap.songprimaryvideocodec" },
+	{ 0x07, "asai", "daap.songalbumid" },
 	{ 0x03, "asgr", "daap.supportsgroups" },
 	{ 0x00, NULL,   NULL }
 };
@@ -320,7 +321,8 @@ typedef enum {
     metaHasVideo,
     metaIsHDVideo,
     metaSongLongSize,
-    metaSongVideoCodec
+    metaSongVideoCodec,
+    metaSongAlbumId
 } MetaFieldName_t;
 
 // structure mapping meta= tag names to bit numbers
@@ -379,6 +381,7 @@ static MetaDataMap	gSongMetaDataMap[] = {
     { "com.apple.itunes.is-hd-video", metaIsHDVideo },
     { "daap.songlongsize", metaSongLongSize },
     { "daap.songprimaryvideocodec", metaSongVideoCodec },
+    { "daap.songalbumid", metaSongAlbumId },
     { 0,			0 }
 };
 
@@ -513,6 +516,19 @@ DAAP_BLOCK *daap_response_songlist(char* metaStr, char* query) {
 }
 
 
+unsigned long long daap_album_id(const char *album) {
+    unsigned long long h = 14695981039346656037ULL; /* FNV-1a 64-bit */
+    const unsigned char *p;
+    if(!album || !*album)
+	return 0;
+    for(p = (const unsigned char *)album; *p; p++) {
+	h ^= (unsigned long long)(*p);
+	h *= 1099511628211ULL;
+    }
+    h &= 0x7FFFFFFFFFFFFFFFULL;
+    return h ? h : 1ULL;
+}
+
 //
 // extracted song entry generation used by both database item lists
 // and play list item lists
@@ -550,6 +566,14 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 
 	if(song->album && (wantsMeta(meta, metaSongAlbum)))
 	    g = g && daap_add_string(mlit,"asal",song->album);
+
+	if(song->album && (wantsMeta(meta, metaSongAlbumId))) {
+	    unsigned long long aid = daap_album_id(song->album);
+	    if(aid)
+		g = g && daap_add_long(mlit,"asai",
+				       (int)(aid >> 32),
+				       (int)(aid & 0xFFFFFFFFULL));
+	}
 
 	if(song->orchestra && (wantsMeta(meta, metaSongAlbumArtist)))
 	    g = g && daap_add_string(mlit,"asaa",song->orchestra);

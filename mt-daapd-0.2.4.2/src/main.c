@@ -563,9 +563,33 @@ void daap_handler(WS_CONNINFO *pwsc) {
                 }
                 free(uri);
             } else if (strncasecmp(last,"groups/",7)==0 && strstr(last, "extra_data/artwork")) {
+                char *p = last + 7;
+                char *slash = strchr(p, '/');
+                unsigned long long group_id = 0;
+                unsigned long int matched_id = 0;
+                ENUMHANDLE henum;
+                MP3FILE *cur;
+                if(slash) *slash = '\0';
+                group_id = strtoull(p, NULL, 10);
                 free(uri);
                 pwsc->close = close;
-                ws_returnerror(pwsc, 204, "No Content");
+                if(group_id) {
+                    henum = db_enum_begin();
+                    while((cur = db_enum(&henum))) {
+                        if(cur->album && daap_album_id(cur->album) == group_id) {
+                            matched_id = cur->id;
+                            break;
+                        }
+                    }
+                    db_enum_end(henum);
+                    if(!matched_id)
+                        matched_id = (unsigned long int)group_id;
+                }
+                if(matched_id) {
+                    serve_item_artwork(pwsc, matched_id);
+                } else {
+                    ws_returnerror(pwsc, 204, "No Content");
+                }
                 return;
             } else if (strncasecmp(last,"items",5)==0) {
                 /* songlist */

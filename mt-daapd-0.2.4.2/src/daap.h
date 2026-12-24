@@ -34,5 +34,6 @@ DAAP_BLOCK *daap_response_playlist_items(unsigned int playlist, char* metaStr, c
 void daap_handle_index(DAAP_BLOCK* block, const char* index);
 DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, unsigned long long meta);
 DAAP_BLOCK* daap_response_browse(const char* name, const char* filter);
+unsigned long long daap_album_id(const char *album);
 
 #endif /* _DAAP_H_ */
