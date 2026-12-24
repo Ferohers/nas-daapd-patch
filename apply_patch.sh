@@ -196,16 +196,23 @@ PYEOF
 # 8b. Home Sharing advertisement (iPhone Music picker lists only _home-sharing services)
 if [ -n "$HS_GROUP_ID" ]; then
     HS_GROUP_ID="$HS_GROUP_ID" "$PYTHON_BIN" - << 'PYEOF'
-import os, re, uuid
+import os, re, socket, uuid
 from xml.sax.saxutils import escape
 group = os.environ["HS_GROUP_ID"].strip()
 assert re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", group), "bad Home Sharing group id: %r" % group
 group = str(uuid.UUID(group))
 with open("/etc/avahi/services/daap.service", "r") as f:
     s = f.read()
-name = re.search(r"<name>([^<]+)</name>", s).group(1)
-port = re.search(r"<port>([^<]+)</port>", s).group(1)
-mid = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s).group(1)
+m_mn = re.search(r"<txt-record>Machine Name=([^<]+)</txt-record>", s)
+m_nm = re.search(r"<name[^>]*>([^<]+)</name>", s)
+name = (m_mn.group(1) if m_mn else (m_nm.group(1) if m_nm else socket.gethostname())).strip()
+if "%h" in name:
+    name = name.replace("%h", socket.gethostname().split(".")[0])
+m_port = re.search(r"<port>([^<]+)</port>", s)
+port = m_port.group(1).strip() if m_port else "3689"
+m_mid = re.search(r"<txt-record>Machine ID=([^<]+)</txt-record>", s)
+assert m_mid, "Machine ID not found in /etc/avahi/services/daap.service"
+mid = m_mid.group(1).strip()
 cid_path = "/root/daapd_backup_orig/home-sharing-client-id"
 if os.path.exists(cid_path):
     with open(cid_path, "r") as f:
