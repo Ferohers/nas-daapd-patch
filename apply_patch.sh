@@ -356,6 +356,16 @@ PYEOF
         PYTHON_ABS="$(command -v "$PYTHON_BIN" 2>/dev/null || echo /usr/bin/python2.7)"
         cat > "$WILDCARD_RUN" <<WCEOF
 #!/bin/sh
+# Wait until mt-daapd is listening on its DAAP port before advertising (avoids
+# early Connection refused, ghost listings when disabled, and boot ENODEV race).
+DAAP_PORT="\$(grep '^FP_PORT=' $WILDCARD_CONF 2>/dev/null | head -n 1 | cut -d= -f2)"
+case "\$DAAP_PORT" in
+    ''|*[!0-9]*) DAAP_PORT=3689 ;;
+esac
+PORT_HEX="\$(printf '%04X' "\$DAAP_PORT")"
+while ! grep -q ":\${PORT_HEX} " /proc/net/tcp /proc/net/tcp6 2>/dev/null; do
+    sleep 2
+done
 exec $PYTHON_ABS $WILDCARD_DST --config $WILDCARD_CONF >> $WILDCARD_LOG 2>&1
 WCEOF
         chmod 755 "$WILDCARD_RUN"
