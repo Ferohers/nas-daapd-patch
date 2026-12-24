@@ -224,7 +224,7 @@ content = """<?xml version="1.0" standalone='no'?><!DOCTYPE service-group SYSTEM
     <name>%s</name>
     <service>
         <type>_home-sharing._tcp</type>
-        <subtype>_%s._home-sharing._tcp</subtype>
+        <subtype>_%s._sub._home-sharing._tcp</subtype>
         <port>%s</port>
 %s
     </service>
