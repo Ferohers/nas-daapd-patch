@@ -29,8 +29,10 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <limits.h>
 #include <assert.h>
 
 #include "configfile.h"
@@ -551,6 +553,60 @@ unsigned long long daap_album_id(const char *album) {
     return h ? h : 1ULL;
 }
 
+static unsigned int daap_artwork_checksum(const MP3FILE *song) {
+    unsigned int csum = (unsigned int)((song->id * 2654435761U) ^ (unsigned int)song->time_modified);
+    if(song->has_video && song->path) {
+	static const char *sidecar_exts[] = { ".jpg", ".jpeg", ".png", ".JPG", ".PNG", NULL };
+	static const char *folder_names[] = {
+	    "cover.jpg", "folder.jpg", "Cover.jpg", "Folder.jpg",
+	    "front.jpg", "album.jpg", "cover.png", "folder.png", NULL
+	};
+	char base[PATH_MAX];
+	char candidate[PATH_MAX];
+	char *slash, *dot;
+	struct stat st;
+	int i, found = 0;
+
+	/* Salt with title-card/category/metadata so TV.app invalidates stale placeholders */
+	csum ^= 0x54433032U;
+	csum ^= (unsigned int)(song->media_kind * 40503U);
+	csum ^= (unsigned int)song->song_length;
+	csum ^= song->video_codec;
+
+	strncpy(base, song->path, sizeof(base) - 1);
+	base[sizeof(base) - 1] = '\0';
+	slash = strrchr(base, '/');
+	dot = strrchr(base, '.');
+	if(dot && (!slash || dot > slash)) {
+	    *dot = '\0';
+	    for(i = 0; sidecar_exts[i]; i++) {
+		snprintf(candidate, sizeof(candidate), "%s%s", base, sidecar_exts[i]);
+		if(stat(candidate, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 16) {
+		    csum ^= ((unsigned int)st.st_mtime * 1103515245U) ^ (unsigned int)st.st_size;
+		    found = 1;
+		    break;
+		}
+	    }
+	}
+	if(!found) {
+	    strncpy(base, song->path, sizeof(base) - 1);
+	    base[sizeof(base) - 1] = '\0';
+	    slash = strrchr(base, '/');
+	    if(slash) {
+		*slash = '\0';
+		for(i = 0; folder_names[i]; i++) {
+		    snprintf(candidate, sizeof(candidate), "%s/%s", base, folder_names[i]);
+		    if(stat(candidate, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 16) {
+			csum ^= ((unsigned int)st.st_mtime * 1103515245U) ^ (unsigned int)st.st_size;
+			break;
+		    }
+		}
+	    }
+	}
+    }
+    return csum ? csum : 1U;
+}
+
 //
 // extracted song entry generation used by both database item lists
 // and play list item lists
@@ -597,15 +653,14 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 				       (int)(aid & 0xFFFFFFFFULL));
 	}
 
-	if(wantsMeta(meta, metaSongExtraData) && !song->has_video)
+	if(wantsMeta(meta, metaSongExtraData))
 	    g = g && daap_add_short(mlit,"ased",1);
 
-	if(wantsMeta(meta, metaSongArtworkCount) && !song->has_video)
+	if(wantsMeta(meta, metaSongArtworkCount))
 	    g = g && daap_add_short(mlit,"asac",1);
 
-	if(wantsMeta(meta, metaArtworkChecksum) && !song->has_video) {
-	    unsigned int csum = (unsigned int)((song->id * 2654435761U) ^ (unsigned int)song->time_modified);
-	    if(!csum) csum = 1;
+	if(wantsMeta(meta, metaArtworkChecksum)) {
+	    unsigned int csum = daap_artwork_checksum(song);
 	    g = g && daap_add_int(mlit,"aeCS",(int)csum);
 	}
 
