@@ -61,6 +61,7 @@ jobs:
 
               # Build patched mt-daapd 0.2.4.2 (static, no mDNS, 64-bit off_t via musl)
               cd /work/mt-daapd-0.2.4.2
+              touch aclocal.m4 configure config.h.in Makefile.in */Makefile.in src/parser.c src/parser.h src/lexer.c 2>/dev/null || true
               ./configure \
                 --build=armv7l-unknown-linux-gnueabihf \
                 --host=armv7l-unknown-linux-gnueabihf \
