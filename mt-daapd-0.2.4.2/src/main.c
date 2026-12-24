@@ -131,18 +131,19 @@ static int start_signal_handler(pthread_t *handler_tid);
 static void daap_handler(WS_CONNINFO *pwsc);
 static int daap_auth(char *username, char *password);
 static void serve_item_artwork(WS_CONNINFO *pwsc, unsigned long int item_id);
-static const char *audio_mime_type(const char *ext);
-static int parse_byte_range(const char *hdr, off_t total_len, off_t *start_out, off_t *end_out);
-
-static const char *audio_mime_type(const char *ext) {
+static const char *audio_mime_type(const MP3FILE *pmp3) {
+    const char *ext = pmp3 ? pmp3->type : NULL;
     if(!ext) return "application/octet-stream";
+    if(!strcasecmp(ext, "m4v")) return "video/x-m4v";
+    if(!strcasecmp(ext, "mov")) return "video/quicktime";
+    if(!strcasecmp(ext, "mp4")) return pmp3->has_video ? "video/mp4" : "audio/mp4";
     if(!strcasecmp(ext, "mp3")) return "audio/mpeg";
-    if(!strcasecmp(ext, "m4a") || !strcasecmp(ext, "m4p") || !strcasecmp(ext, "mp4")) return "audio/mp4";
+    if(!strcasecmp(ext, "m4a") || !strcasecmp(ext, "m4p")) return "audio/mp4";
     if(!strcasecmp(ext, "aac")) return "audio/aac";
     if(!strcasecmp(ext, "wav")) return "audio/wav";
     if(!strcasecmp(ext, "ogg")) return "audio/ogg";
     if(!strcasecmp(ext, "flac")) return "audio/flac";
-    return "audio/mpeg";
+    return pmp3->has_video ? "video/mp4" : "audio/mpeg";
 }
 
 /*
@@ -461,7 +462,7 @@ void daap_handler(WS_CONNINFO *pwsc) {
     off_t real_len;
     off_t file_len;
 
-    int bytes_copied=0;
+    off_t bytes_copied=0;
 
     GZIP_STREAM *gz;
 
@@ -711,7 +712,7 @@ void daap_handler(WS_CONNINFO *pwsc) {
                     send_len = real_len;
                 }
 
-                ws_addresponseheader(pwsc,"Content-Type","%s",audio_mime_type(pmp3->type));
+                ws_addresponseheader(pwsc,"Content-Type","%s",audio_mime_type(pmp3));
                 ws_addresponseheader(pwsc,"Content-Length","%lld",(long long)send_len);
                 ws_addresponseheader(pwsc,"Connection","close");
 
@@ -740,12 +741,12 @@ void daap_handler(WS_CONNINFO *pwsc) {
                         lseek(file_fd,offset,SEEK_SET);
                     }
 
-                    if((bytes_copied=(int)copyfile_len(file_fd,pwsc->fd,send_len)) == -1) {
+                    if((bytes_copied=copyfile_len(file_fd,pwsc->fd,send_len)) == -1) {
                         DPRINTF(E_INF,L_WS,"Error copying file to remote... %s\n",
                                 strerror(errno));
                     } else {
-                        DPRINTF(E_INF,L_WS,"Finished streaming file to remote: %d bytes\n",
-                                bytes_copied);
+                        DPRINTF(E_INF,L_WS,"Finished streaming file to remote: %lld bytes\n",
+                                (long long)bytes_copied);
                     }
                 }
 
@@ -771,6 +772,7 @@ int daemon_start(void) {
     signal(SIGTTOU, SIG_IGN);
     signal(SIGTTIN, SIG_IGN);
     signal(SIGTSTP, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
 
     // Fork and exit
     if ((childpid = fork()) < 0) {

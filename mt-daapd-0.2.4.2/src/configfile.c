@@ -275,7 +275,7 @@ int config_read(char *file) {
     config.compress=0;
 
     /* DWB: use alloced space so it can be freed without errors */
-    config.extensions=strdup(".mp3");
+    config.extensions=strdup(".mp3,.m4a,.mp4,.m4v,.mov");
 
     /* DWB: use alloced space so it can be freed without errors */
     config.servername=strdup("mt-daapd " VERSION);

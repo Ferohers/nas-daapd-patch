@@ -46,7 +46,7 @@
 /*
  * Defines
  */
-#define DB_VERSION 8
+#define DB_VERSION 9
 #define STRLEN(a) (a) ? strlen((a)) + 1 : 1 
 #define MAYBEFREE(a) { if((a)) free((a)); };
 
@@ -92,7 +92,7 @@ typedef struct tag_mp3packed {
     int bitrate;
     int samplerate;
     int song_length;
-    int file_size;
+    long long file_size;
     int year;
     
     int track;
@@ -107,6 +107,13 @@ typedef struct tag_mp3packed {
     int db_timestamp;
 
     int bpm;
+
+    int item_kind;
+    int data_kind;
+    int media_kind;
+    int has_video;
+    unsigned int video_codec;
+    int is_hd_video;
 
     char compilation;
 
@@ -821,7 +828,7 @@ datum *db_packrecord(MP3FILE *pmp3) {
     ppacked->bitrate=pmp3->bitrate;
     ppacked->samplerate=pmp3->samplerate;
     ppacked->song_length=pmp3->song_length;
-    ppacked->file_size=pmp3->file_size;
+    ppacked->file_size=(long long)pmp3->file_size;
     ppacked->year=pmp3->year;
     ppacked->track=pmp3->track;
     ppacked->total_tracks=pmp3->total_tracks;
@@ -832,6 +839,12 @@ datum *db_packrecord(MP3FILE *pmp3) {
     ppacked->time_played=pmp3->time_played;
     ppacked->db_timestamp=pmp3->db_timestamp;
     ppacked->bpm=pmp3->bpm;
+    ppacked->item_kind=pmp3->item_kind;
+    ppacked->data_kind=pmp3->data_kind;
+    ppacked->media_kind=pmp3->media_kind;
+    ppacked->has_video=pmp3->has_video;
+    ppacked->video_codec=pmp3->video_codec;
+    ppacked->is_hd_video=pmp3->is_hd_video;
     ppacked->compilation=pmp3->compilation;
     ppacked->id=pmp3->id;
 
@@ -931,7 +944,7 @@ int db_unpackrecord(datum *pdatum, MP3FILE *pmp3) {
     pmp3->bitrate=ppacked->bitrate;
     pmp3->samplerate=ppacked->samplerate;
     pmp3->song_length=ppacked->song_length;
-    pmp3->file_size=ppacked->file_size;
+    pmp3->file_size=(off_t)ppacked->file_size;
     pmp3->year=ppacked->year;
     pmp3->track=ppacked->track;
     pmp3->total_tracks=ppacked->total_tracks;
@@ -942,6 +955,13 @@ int db_unpackrecord(datum *pdatum, MP3FILE *pmp3) {
     pmp3->db_timestamp=ppacked->db_timestamp;
     pmp3->time_played=ppacked->time_played;
     pmp3->bpm=ppacked->bpm;
+    pmp3->item_kind=ppacked->item_kind;
+    pmp3->data_kind=ppacked->data_kind;
+    pmp3->media_kind=ppacked->media_kind;
+    pmp3->has_video=ppacked->has_video;
+    pmp3->video_codec=ppacked->video_codec;
+    pmp3->is_hd_video=ppacked->is_hd_video;
+    pmp3->mp4_stik=-1;
     pmp3->compilation=ppacked->compilation;
     pmp3->id=ppacked->id;
 

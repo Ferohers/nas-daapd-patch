@@ -132,10 +132,15 @@ DAAP_ITEMS taglist[] = {
 	{ 0x0C, "apso", "daap.playlistsongs" },
 	{ 0x0C, "arsv", "daap.resolve" },
 	{ 0x0C, "arif", "daap.resolveinfo" },
-	{ 0x05, "aeNV", "com.apple.itunes.norm-volume" },
+	{ 0x01, "aeNV", "com.apple.itunes.norm-volume" },
 	{ 0x01, "aeSP", "com.apple.itunes.smart-playlist" },
+	{ 0x01, "aePS", "com.apple.itunes.special-playlist" },
+	{ 0x01, "aeHV", "com.apple.itunes.has-video" },
+	{ 0x01, "aeHD", "com.apple.itunes.is-hd-video" },
 	{ 0x01, "aeMK", "com.apple.itunes.mediakind" },
 	{ 0x05, "aeMk", "com.apple.itunes.extended-media-kind" },
+	{ 0x07, "asls", "daap.songlongsize" },
+	{ 0x05, "asvc", "daap.songprimaryvideocodec" },
 	{ 0x03, "asgr", "daap.supportsgroups" },
 	{ 0x00, NULL,   NULL }
 };
@@ -311,7 +316,11 @@ typedef enum {
     metaSongYear,
     metaSongAlbumArtist,
     metaMediaKind,
-    metaExtendedMediaKind
+    metaExtendedMediaKind,
+    metaHasVideo,
+    metaIsHDVideo,
+    metaSongLongSize,
+    metaSongVideoCodec
 } MetaFieldName_t;
 
 // structure mapping meta= tag names to bit numbers
@@ -366,6 +375,10 @@ static MetaDataMap	gSongMetaDataMap[] = {
     { "daap.songyear",		metaSongYear },
     { "com.apple.itunes.mediakind", metaMediaKind },
     { "com.apple.itunes.extended-media-kind", metaExtendedMediaKind },
+    { "com.apple.itunes.has-video", metaHasVideo },
+    { "com.apple.itunes.is-hd-video", metaIsHDVideo },
+    { "daap.songlongsize", metaSongLongSize },
+    { "daap.songprimaryvideocodec", metaSongVideoCodec },
     { 0,			0 }
 };
 
@@ -514,11 +527,20 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 	if(wantsMeta(meta, metaItemKind))
 	    g = g && daap_add_char(mlit,"mikd",song->item_kind); /* audio */
 
-	if(wantsMeta(meta, metaMediaKind))
-	    g = g && daap_add_char(mlit,"aeMK",song->media_kind);
+	if(wantsMeta(meta, metaMediaKind) && song->media_kind <= 255)
+	    g = g && daap_add_char(mlit,"aeMK",(char)song->media_kind);
 
 	if(wantsMeta(meta, metaExtendedMediaKind))
 	    g = g && daap_add_int(mlit,"aeMk",song->media_kind);
+
+	if(wantsMeta(meta, metaHasVideo) && song->has_video)
+	    g = g && daap_add_char(mlit,"aeHV",1);
+
+	if(wantsMeta(meta, metaIsHDVideo) && song->has_video)
+	    g = g && daap_add_char(mlit,"aeHD",song->is_hd_video ? 1 : 0);
+
+	if(wantsMeta(meta, metaSongVideoCodec) && song->has_video && song->video_codec)
+	    g = g && daap_add_int(mlit,"asvc",(int)song->video_codec);
 
 	if(wantsMeta(meta, metaSongDataKind))
 	    g = g && daap_add_char(mlit,"asdk",song->data_kind); /* local file */
@@ -597,7 +619,12 @@ DAAP_BLOCK* daap_add_song_entry(DAAP_BLOCK* mlcl, MP3FILE* song, MetaField_t met
 	    g = g && daap_add_int(mlit,"assr",song->samplerate); /* samp rate */
 		    
 	if(song->file_size && (wantsMeta(meta, metaSongSize)))
-	    g = g && daap_add_int(mlit,"assz",song->file_size); /* Size! */
+	    g = g && daap_add_int(mlit,"assz",(int)((unsigned long long)song->file_size & 0xFFFFFFFFULL)); /* Size! */
+
+	if(song->file_size && (wantsMeta(meta, metaSongLongSize)))
+	    g = g && daap_add_long(mlit,"asls",
+				   (int)((unsigned long long)song->file_size >> 32),
+				   (int)((unsigned long long)song->file_size & 0xFFFFFFFFULL)); /* 64-bit size! */
 		    
 	if(wantsMeta(meta, metaSongStartTime))
 	    g = g && daap_add_int(mlit,"asst",0); /* song start time? */
@@ -679,6 +706,61 @@ DAAP_BLOCK *daap_response_update(int fd, int clientver) {
  *
  * handle the daap block for the /databases/containers URI
  */
+/* Virtual special playlists for Apple Home Sharing (Music/TV apps) */
+#define VPL_MUSIC_ID        0x7FFFFF01U
+#define VPL_MUSICVIDEOS_ID  0x7FFFFF02U
+#define VPL_MOVIES_ID       0x7FFFFF03U
+#define VPL_TVSHOWS_ID      0x7FFFFF04U
+
+static int vpl_matches(unsigned int playlist, const MP3FILE *song) {
+    if(!song) return 0;
+    switch(playlist) {
+    case VPL_MUSIC_ID:       return (song->media_kind == 1 || song->media_kind == 32);
+    case VPL_MUSICVIDEOS_ID: return (song->media_kind == 32);
+    case VPL_MOVIES_ID:      return (song->media_kind == 2 || song->media_kind == 1024);
+    case VPL_TVSHOWS_ID:     return (song->media_kind == 64);
+    default:                 return 0;
+    }
+}
+
+static int vpl_is_virtual(unsigned int playlist) {
+    return (playlist >= VPL_MUSIC_ID && playlist <= VPL_TVSHOWS_ID);
+}
+
+static void vpl_collect_stats(int *cnt_music, int *cnt_mv, int *cnt_movies, int *cnt_tv, unsigned int *db_aemk) {
+    ENUMHANDLE henum;
+    MP3FILE *cur;
+    *cnt_music = 0;
+    *cnt_mv = 0;
+    *cnt_movies = 0;
+    *cnt_tv = 0;
+    *db_aemk = 0;
+    henum = db_enum_begin();
+    while((cur = db_enum(&henum))) {
+	*db_aemk |= (unsigned int)cur->media_kind;
+	if(cur->media_kind == 1 || cur->media_kind == 32) (*cnt_music)++;
+	if(cur->media_kind == 32) (*cnt_mv)++;
+	if(cur->media_kind == 2 || cur->media_kind == 1024) (*cnt_movies)++;
+	if(cur->media_kind == 64) (*cnt_tv)++;
+    }
+    db_enum_end(henum);
+}
+
+static DAAP_BLOCK *vpl_add_entry(DAAP_BLOCK *mlcl, unsigned int id, const char *name, char aePS, int count) {
+    DAAP_BLOCK *mlit = daap_add_empty(mlcl, "mlit");
+    int g = (mlit != NULL);
+    if(mlit) {
+	g = g && daap_add_int(mlit, "miid", (int)id);
+	g = g && daap_add_long(mlit, "mper", 0, (int)id);
+	g = g && daap_add_string(mlit, "minm", (char *)name);
+	g = g && daap_add_int(mlit, "mpco", 0);
+	g = g && daap_add_int(mlit, "mimc", count);
+	g = g && daap_add_char(mlit, "aeSP", 0x1);
+	g = g && daap_add_char(mlit, "aePS", aePS);
+    }
+    return g ? mlit : NULL;
+}
+
 DAAP_BLOCK *daap_response_playlists(char *name) {
     DAAP_BLOCK *root=NULL;
     DAAP_BLOCK *mlcl=NULL;
@@ -686,15 +768,28 @@ DAAP_BLOCK *daap_response_playlists(char *name) {
     int g=1;
     int playlistid;
     ENUMHANDLE henum;
+    int cnt_music=0, cnt_mv=0, cnt_movies=0, cnt_tv=0;
+    unsigned int db_aemk=0;
+    int has_video_cats;
+    int vpl_count = 0;
+    int total_pl;
 
     DPRINTF(E_DBG,L_DAAP,"Preparing to send playlists\n");
+
+    vpl_collect_stats(&cnt_music, &cnt_mv, &cnt_movies, &cnt_tv, &db_aemk);
+    has_video_cats = (cnt_mv > 0 || cnt_movies > 0 || cnt_tv > 0);
+    if(has_video_cats && cnt_music > 0) vpl_count++;
+    if(cnt_mv > 0) vpl_count++;
+    if(cnt_movies > 0) vpl_count++;
+    if(cnt_tv > 0) vpl_count++;
+    total_pl = 1 + vpl_count + db_get_playlist_count();
     
     root=daap_add_empty(NULL,"aply");
     if(root) {
 	g = (int)daap_add_int(root,"mstt",200);
 	g = g && daap_add_char(root,"muty",0); 
-	g = g && daap_add_int(root,"mtco",1 + db_get_playlist_count());
-	g = g && daap_add_int(root,"mrco",1 + db_get_playlist_count());
+	g = g && daap_add_int(root,"mtco",total_pl);
+	g = g && daap_add_int(root,"mrco",total_pl);
 	mlcl=daap_add_empty(root,"mlcl");
 	if(mlcl) {
 	    mlit=daap_add_empty(mlcl,"mlit");
@@ -708,6 +803,16 @@ DAAP_BLOCK *daap_response_playlists(char *name) {
 	    }
 
 	    g = g && mlit;
+
+	    /* Emit virtual special playlists only when video items exist */
+	    if(has_video_cats && cnt_music > 0)
+		g = g && vpl_add_entry(mlcl, VPL_MUSIC_ID, "Music", 6, cnt_music);
+	    if(cnt_mv > 0)
+		g = g && vpl_add_entry(mlcl, VPL_MUSICVIDEOS_ID, "Music Videos", 19, cnt_mv);
+	    if(cnt_movies > 0)
+		g = g && vpl_add_entry(mlcl, VPL_MOVIES_ID, "Movies", 4, cnt_movies);
+	    if(cnt_tv > 0)
+		g = g && vpl_add_entry(mlcl, VPL_TVSHOWS_ID, "TV Shows", 5, cnt_tv);
 
 	    /* add the rest of the playlists */
 	    henum=db_playlist_enum_begin();
@@ -759,8 +864,19 @@ DAAP_BLOCK *daap_response_dbinfo(char *name) {
     DAAP_BLOCK *mlcl=NULL;
     DAAP_BLOCK *mlit=NULL;
     int g=1;
+    int cnt_music=0, cnt_mv=0, cnt_movies=0, cnt_tv=0;
+    unsigned int db_aemk=0;
+    int has_video_cats;
+    int vpl_count = 0;
 
     DPRINTF(E_DBG,L_DAAP|L_DB,"Preparing to send db info\n");
+
+    vpl_collect_stats(&cnt_music, &cnt_mv, &cnt_movies, &cnt_tv, &db_aemk);
+    has_video_cats = (cnt_mv > 0 || cnt_movies > 0 || cnt_tv > 0);
+    if(has_video_cats && cnt_music > 0) vpl_count++;
+    if(cnt_mv > 0) vpl_count++;
+    if(cnt_movies > 0) vpl_count++;
+    if(cnt_tv > 0) vpl_count++;
     
     root=daap_add_empty(NULL,"avdb");
     if(root) {
@@ -775,8 +891,10 @@ DAAP_BLOCK *daap_response_dbinfo(char *name) {
 		g = g && daap_add_int(mlit,"miid",1);
 		g = g && daap_add_long(mlit,"mper",0,1);
 		g = g && daap_add_string(mlit,"minm",name);
-		g = g && daap_add_int(mlit,"mimc",db_get_song_count()); /* songs */
-		g = g && daap_add_int(mlit,"mctc",1 + db_get_playlist_count()); /* playlists */
+		g = g && daap_add_int(mlit,"mimc",db_get_song_count()); /* songs + videos */
+		g = g && daap_add_int(mlit,"mctc",1 + vpl_count + db_get_playlist_count()); /* playlists */
+		if(db_aemk)
+		    g = g && daap_add_int(mlit,"aeMk",(int)db_aemk);
 	    }
 	}
     }
@@ -910,7 +1028,7 @@ DAAP_BLOCK *daap_response_playlist_items(unsigned int playlist, char* metaStr, c
 
     DPRINTF(E_DBG,L_DAAP|L_PL,"Preparing to send playlist items for pl #%d\n",playlist);
     
-    if(playlist == 1) {
+    if(playlist == 1 || vpl_is_virtual(playlist)) {
 	henum=db_enum_begin();
     } else {
 	henum=db_playlist_items_enum_begin(playlist);
@@ -931,8 +1049,10 @@ DAAP_BLOCK *daap_response_playlist_items(unsigned int playlist, char* metaStr, c
 	mlcl=daap_add_empty(root,"mlcl");
 
 	if(mlcl) {
-	    if(playlist == 1) {
+	    if(playlist == 1 || vpl_is_virtual(playlist)) {
 		while((current=db_enum(&henum))) {
+		    if(playlist != 1 && !vpl_matches(playlist, current))
+			continue;
 		    if(0 == filter || query_test(filter, current))
 		    {
 			songs++;
@@ -969,7 +1089,7 @@ DAAP_BLOCK *daap_response_playlist_items(unsigned int playlist, char* metaStr, c
 	} else g=0;
     }
 
-    if(playlist == 1)
+    if(playlist == 1 || vpl_is_virtual(playlist))
 	db_enum_end(henum);
     else
 	db_playlist_items_enum_end(henum);

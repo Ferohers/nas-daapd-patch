@@ -42,7 +42,7 @@ typedef struct tag_mp3file {
     int bitrate;
     int samplerate;
     int song_length;
-    int file_size;
+    off_t file_size;
     int year;        /* TDRC */
     
     int track;       /* TRCK */
@@ -66,6 +66,10 @@ typedef struct tag_mp3file {
     int item_kind;		/* song or movie */
     int data_kind;              /* dmap.datakind (asdk) */
     int media_kind;             /* com.apple.itunes.mediakind / extended-media-kind */
+    int has_video;              /* com.apple.itunes.has-video (aeHV) */
+    unsigned int video_codec;   /* daap.songprimaryvideocodec (asvc) FourCC */
+    int is_hd_video;            /* com.apple.itunes.is-hd-video (aeHD) */
+    int mp4_stik;               /* raw MP4 'stik' atom value (-1 if unset) */
 
     char compilation;
 } MP3FILE;

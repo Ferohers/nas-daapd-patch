@@ -312,7 +312,8 @@ static taghandler taghandlers[] = {
     { "aac", scan_get_aactags, scan_get_aacfileinfo },
     { "mp4", scan_get_aactags, scan_get_aacfileinfo },
     { "m4a", scan_get_aactags, scan_get_aacfileinfo },
-    { "m4p", scan_get_aactags, scan_get_aacfileinfo },
+    { "m4v", scan_get_aactags, scan_get_aacfileinfo },
+    { "mov", scan_get_aactags, scan_get_aacfileinfo },
     { "mp3", scan_get_mp3tags, scan_get_mp3fileinfo },
     { "url", scan_get_nultags, scan_get_urlfileinfo },
 #ifdef OGGVORBIS
@@ -743,10 +744,18 @@ void scan_music_file(char *path, struct dirent *pde, struct stat *psb) {
     DPRINTF(E_INF,L_SCAN,"Found music file: %s\n",pde->d_name);
     
     memset((void*)&mp3file,0,sizeof(mp3file));
+    mp3file.mp4_stik = -1;
     mp3file.path=mp3_path;
     mp3file.fname=pde->d_name;
-    if(strlen(pde->d_name) > 4)
+    if(strrchr(pde->d_name, '.'))
 	mp3file.type=strdup(strrchr(pde->d_name, '.') + 1);
+
+    /* Never serve Apple FairPlay DRM files */
+    if(mp3file.type && !strcasecmp(mp3file.type, "m4p")) {
+	DPRINTF(E_LOG,L_SCAN,"Skipping DRM-protected file: %s\n",pde->d_name);
+	scan_freetags(&mp3file);
+	return;
+    }
     
     /* FIXME: assumes that st_ino is a u_int_32 
        DWB: also assumes that the library is contained entirely within
@@ -783,30 +792,112 @@ void scan_music_file(char *path, struct dirent *pde, struct stat *psb) {
  *
  * Find an AAC atom
  */
+/*
+ * Read an MP4 box header (supports 32-bit size, 64-bit largesize==1, and size==0 to container end).
+ * Returns 0 on success with *box_size = total box size and *hdr_size = 8 or 16.
+ */
+static int mp4_read_box_hdr(FILE *fp, off_t container_end, char type[4], off_t *box_size, off_t *hdr_size) {
+    unsigned char raw[8];
+    unsigned int sz32;
+    off_t cur = ftello(fp);
+    if(cur < 0 || cur + 8 > container_end)
+	return -1;
+    if(fread(raw, 1, 8, fp) != 8)
+	return -1;
+    sz32 = ((unsigned int)raw[0] << 24) | ((unsigned int)raw[1] << 16) |
+	   ((unsigned int)raw[2] << 8)  | ((unsigned int)raw[3]);
+    memcpy(type, raw + 4, 4);
+    if(sz32 == 1) {
+	unsigned char ext[8];
+	unsigned long long sz64;
+	if(cur + 16 > container_end || fread(ext, 1, 8, fp) != 8)
+	    return -1;
+	sz64 = ((unsigned long long)ext[0] << 56) | ((unsigned long long)ext[1] << 48) |
+	       ((unsigned long long)ext[2] << 40) | ((unsigned long long)ext[3] << 32) |
+	       ((unsigned long long)ext[4] << 24) | ((unsigned long long)ext[5] << 16) |
+	       ((unsigned long long)ext[6] << 8)  | ((unsigned long long)ext[7]);
+	if(sz64 < 16 || cur + (off_t)sz64 > container_end)
+	    return -1;
+	*hdr_size = 16;
+	*box_size = (off_t)sz64;
+	return 0;
+    } else if(sz32 == 0) {
+	*hdr_size = 8;
+	*box_size = container_end - cur;
+	return (*box_size >= 8) ? 0 : -1;
+    } else if(sz32 < 8 || cur + (off_t)sz32 > container_end) {
+	return -1;
+    }
+    *hdr_size = 8;
+    *box_size = (off_t)sz32;
+    return 0;
+}
+
+static unsigned int mp4_be32(const unsigned char *p) {
+    return ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) |
+	   ((unsigned int)p[2] << 8)  | ((unsigned int)p[3]);
+}
+
+static unsigned long long mp4_be64(const unsigned char *p) {
+    return ((unsigned long long)mp4_be32(p) << 32) | mp4_be32(p + 4);
+}
+
+/*
+ * scan_aac_findatom
+ *
+ * Find an MP4/AAC atom using 64-bit offsets and largesize support.
+ * Keeps legacy signature for dynamic-art.c compatibility.
+ */
 long scan_aac_findatom(FILE *fin, long max_offset, char *which_atom, int *atom_size) {
-    long current_offset=0;
-    int size;
-    char atom[4];
+    off_t start = ftello(fin);
+    off_t limit;
+    off_t cur;
 
-    while(current_offset < max_offset) {
-	if(fread((void*)&size,1,sizeof(int),fin) != sizeof(int))
+    if(start < 0 || max_offset <= 0)
+	return -1;
+    limit = start + (off_t)max_offset;
+    cur = start;
+
+    while(cur + 8 <= limit) {
+	char type[4];
+	off_t bsize = 0, hsize = 0;
+	if(fseeko(fin, cur, SEEK_SET) != 0)
 	    return -1;
-
-	size=ntohl(size);
-
-	if(size <= 7) /* something not right */
+	if(mp4_read_box_hdr(fin, limit, type, &bsize, &hsize) != 0)
 	    return -1;
-
-	if(fread(atom,1,4,fin) != 4) 
-	    return -1;
-
-	if(strncasecmp(atom,which_atom,4) == 0) {
-	    *atom_size=size;
-	    return current_offset;
+	if(strncasecmp(type, which_atom, 4) == 0) {
+	    *atom_size = (bsize > 0x7FFFFFFFLL) ? 0x7FFFFFFF : (int)bsize;
+	    return (long)(cur - start);
 	}
+	cur += bsize;
+    }
 
-	fseek(fin,size-8,SEEK_CUR);
-	current_offset+=size;
+    return -1;
+}
+
+static off_t mp4_find_atom64(FILE *fin, off_t max_len, const char *which_atom, off_t *atom_size, off_t *hdr_size_out) {
+    off_t start = ftello(fin);
+    off_t limit;
+    off_t cur;
+
+    if(start < 0 || max_len <= 0)
+	return -1;
+    limit = start + max_len;
+    cur = start;
+
+    while(cur + 8 <= limit) {
+	char type[4];
+	off_t bsize = 0, hsize = 0;
+	if(fseeko(fin, cur, SEEK_SET) != 0)
+	    return -1;
+	if(mp4_read_box_hdr(fin, limit, type, &bsize, &hsize) != 0)
+	    return -1;
+	if(strncasecmp(type, which_atom, 4) == 0) {
+	    if(atom_size) *atom_size = bsize;
+	    if(hdr_size_out) *hdr_size_out = hsize;
+	    return cur;
+	}
+	cur += bsize;
     }
 
     return -1;
@@ -854,14 +945,20 @@ int scan_get_aactags(char *file, MP3FILE *pmp3) {
 		break;
 			
 	    len=current_size-7;  /* for ill-formed too-short tags */
+	    if(current_size < 8 || current_size > atom_length - current_offset || current_size > 1048576)
+		break;
 	    if(len < 22)
 		len=22;
 
 	    current_data=(char*)malloc(len);  /* extra byte */
+	    if(!current_data)
+		break;
 	    memset(current_data,0x00,len);
 
-	    if(fread(current_data,1,current_size-8,fin) != current_size-8) 
+	    if(fread(current_data,1,current_size-8,fin) != (size_t)(current_size-8)) {
+		free(current_data);
 		break;
+	    }
 
 	    if(!memcmp(current_atom,"\xA9" "nam",4)) { /* Song name */
 		pmp3->title=strdup((char*)&current_data[16]);
@@ -917,6 +1014,10 @@ int scan_get_aactags(char *file, MP3FILE *pmp3) {
 		pmp3->orchestra = strdup((char*)&current_data[16]);
 	    } else if (!memcmp(current_atom, "cpil", 4)) {
 		pmp3->compilation = current_data[16];
+	    } else if (!memcmp(current_atom, "stik", 4)) {
+		if (current_size >= 25 && !memcmp(&current_data[4], "data", 4)) {
+		    pmp3->mp4_stik = (unsigned char)current_data[16];
+		}
 	    }
 
 	    free(current_data);
@@ -1184,7 +1285,7 @@ int scan_get_fileinfo(char *file, MP3FILE *pmp3) {
 
     /* dispatch to appropriate tag handler */
     for(hdl = taghandlers ; hdl->suffix ; ++hdl)
-	if(!strcmp(hdl->suffix, pmp3->type))
+	if(!strcasecmp(hdl->suffix, pmp3->type))
 	    break;
 
     if(hdl->files)
@@ -1197,9 +1298,9 @@ int scan_get_fileinfo(char *file, MP3FILE *pmp3) {
     }
 
     /* we can at least get this */
-    fseek(infile,0,SEEK_END);
-    file_size=ftell(infile);
-    fseek(infile,0,SEEK_SET);
+    fseeko(infile,0,SEEK_END);
+    file_size=ftello(infile);
+    fseeko(infile,0,SEEK_SET);
 
     pmp3->file_size=file_size;
 
@@ -1210,62 +1311,59 @@ int scan_get_fileinfo(char *file, MP3FILE *pmp3) {
 /*
  * aac_drilltoatom
  *
- * Returns the offset of the atom specified by the given path or -1 if
- * not found. atom_path is a colon separated list of atoms specifying
- * a path from parent node to the target node. All paths must be specified
- * from the root.
+ * Returns the 64-bit offset of the atom specified by the given path or -1 if
+ * not found. Uses fseeko/ftello and supports largesize MP4 atoms (>4 GiB).
  */
 off_t aac_drilltoatom(FILE *aac_fp, char *atom_path, unsigned int *atom_length)
 {
-    long          atom_offset;
+    off_t         atom_pos;
+    off_t         atom_sz = 0, hdr_sz = 0;
     off_t         file_size;
+    off_t         search_len;
     char          *cur_p, *end_p;
     char          atom_name[5];
 
-    fseek(aac_fp, 0, SEEK_END);
-    file_size = ftell(aac_fp);
-    rewind(aac_fp);
+    if(fseeko(aac_fp, 0, SEEK_END) != 0)
+	return -1;
+    file_size = ftello(aac_fp);
+    if(file_size <= 0)
+	return -1;
+    fseeko(aac_fp, 0, SEEK_SET);
+    search_len = file_size;
 
-    end_p = atom_path;
-    while (*end_p != '\0')
-	{
-	    end_p++;
-	}
+    end_p = atom_path + strlen(atom_path);
     atom_name[4] = '\0';
     cur_p = atom_path;
 
-    while (cur_p != NULL)
-	{
-	    if ((end_p - cur_p) < 4)
-		{
-		    return -1;
-		}
-	    strncpy(atom_name, cur_p, 4);
-	    atom_offset = scan_aac_findatom(aac_fp, file_size, atom_name, atom_length);
-	    if (atom_offset == -1)
-		{
-		    return -1;
-		}
-	    DPRINTF(E_DBG,L_SCAN,"Found %s atom at off %ld.\n", atom_name, ftell(aac_fp) - 8);
-	    cur_p = strchr(cur_p, ':');
-	    if (cur_p != NULL)
-		{
-		    cur_p++;
-
-		    /* PENDING: Hack to deal with atoms that have extra data in addition
-		       to having child atoms. This should be dealt in a better fashion
-		       than this (table with skip offsets or an actual real mp4 parser.) */
-		    if (!strcmp(atom_name, "meta")) {
-			fseek(aac_fp, 4, SEEK_CUR);
-		    } else if (!strcmp(atom_name, "stsd")) {
-			fseek(aac_fp, 8, SEEK_CUR);
-		    } else if (!strcmp(atom_name, "mp4a")) {
-			fseek(aac_fp, 28, SEEK_CUR);
-		    }
-		}
+    while (cur_p != NULL) {
+	if ((end_p - cur_p) < 4)
+	    return -1;
+	strncpy(atom_name, cur_p, 4);
+	atom_pos = mp4_find_atom64(aac_fp, search_len, atom_name, &atom_sz, &hdr_sz);
+	if (atom_pos == -1)
+	    return -1;
+	if (atom_length)
+	    *atom_length = (atom_sz > 0xFFFFFFFFLL) ? 0xFFFFFFFFU : (unsigned int)atom_sz;
+	cur_p = strchr(cur_p, ':');
+	if (cur_p != NULL) {
+	    off_t next_off = atom_pos + hdr_sz;
+	    cur_p++;
+	    if (!strcmp(atom_name, "meta")) {
+		next_off += 4;
+	    } else if (!strcmp(atom_name, "stsd")) {
+		next_off += 8;
+	    } else if (!strcmp(atom_name, "mp4a")) {
+		next_off += 28;
+	    }
+	    if(next_off > atom_pos + atom_sz)
+		return -1;
+	    search_len = (atom_pos + atom_sz) - next_off;
+	    if(fseeko(aac_fp, next_off, SEEK_SET) != 0)
+		return -1;
 	}
+    }
 
-    return ftell(aac_fp) - 8;
+    return atom_pos;
 }
 
 /*
@@ -1326,112 +1424,152 @@ int scan_get_urlfileinfo(char *file, MP3FILE *pmp3) {
  *
  * Get info from the actual aac headers
  */
+/*
+ * Bounded recursive MP4 'moov' scanner (zero external dependencies).
+ * Detects video tracks (avc1/avc3/hvc1/mp4v), HD resolution, audio samplerate,
+ * mvhd duration/timestamps (v0 and v1), and FairPlay/DRM protection atoms
+ * (sinf/schm/drmi/encv/enca).
+ */
+static void mp4_walk_container(FILE *fp, off_t start, off_t end, int depth, MP3FILE *pmp3, int *is_drm) {
+    off_t cur = start;
+    if(depth > 8 || *is_drm)
+	return;
+
+    while(cur + 8 <= end && !*is_drm) {
+	char type[4];
+	off_t bsize = 0, hsize = 0;
+	off_t body;
+	if(fseeko(fp, cur, SEEK_SET) != 0)
+	    break;
+	if(mp4_read_box_hdr(fp, end, type, &bsize, &hsize) != 0)
+	    break;
+	body = cur + hsize;
+
+	if(!memcmp(type, "sinf", 4) || !memcmp(type, "schm", 4) ||
+	   !memcmp(type, "drmi", 4) || !memcmp(type, "encv", 4) ||
+	   !memcmp(type, "enca", 4)) {
+	    *is_drm = 1;
+	    return;
+	} else if(!memcmp(type, "mvhd", 4)) {
+	    unsigned char buf[36];
+	    if(bsize - hsize >= 20 && fread(buf, 1, 20, fp) == 20) {
+		unsigned int timescale = 0;
+		unsigned long long duration = 0;
+		if(buf[0] == 1) {
+		    if(bsize - hsize >= 32 && fread(buf + 20, 1, 12, fp) == 12) {
+			unsigned long long ctime = mp4_be64(buf + 4);
+			unsigned long long mtime = mp4_be64(buf + 12);
+			timescale = mp4_be32(buf + 20);
+			duration = mp4_be64(buf + 24);
+			if(ctime) pmp3->time_added = mac_to_unix_time((int)ctime);
+			if(mtime) pmp3->time_modified = mac_to_unix_time((int)mtime);
+		    }
+		} else if(buf[0] == 0) {
+		    unsigned int ctime = mp4_be32(buf + 4);
+		    unsigned int mtime = mp4_be32(buf + 8);
+		    timescale = mp4_be32(buf + 12);
+		    duration = mp4_be32(buf + 16);
+		    if(ctime) pmp3->time_added = mac_to_unix_time((int)ctime);
+		    if(mtime) pmp3->time_modified = mac_to_unix_time((int)mtime);
+		}
+		if(timescale > 0 && duration > 0) {
+		    unsigned long long ms = (duration * 1000ULL) / timescale;
+		    pmp3->song_length = (ms > 0x7FFFFFFFULL) ? 0x7FFFFFFF : (int)ms;
+		}
+	    }
+	} else if(!memcmp(type, "stsd", 4)) {
+	    if(body + 8 <= cur + bsize)
+		mp4_walk_container(fp, body + 8, cur + bsize, depth + 1, pmp3, is_drm);
+	} else if(!memcmp(type, "avc1", 4) || !memcmp(type, "avc3", 4) ||
+		  !memcmp(type, "hvc1", 4) || !memcmp(type, "mp4v", 4)) {
+	    unsigned char vbuf[28];
+	    unsigned int fourcc = mp4_be32((const unsigned char *)type);
+	    pmp3->has_video = 1;
+	    if(!pmp3->video_codec)
+		pmp3->video_codec = fourcc;
+	    if(bsize - hsize >= 28 && fread(vbuf, 1, 28, fp) == 28) {
+		unsigned int width  = ((unsigned int)vbuf[24] << 8) | vbuf[25];
+		unsigned int height = ((unsigned int)vbuf[26] << 8) | vbuf[27];
+		if(width >= 1280 || height >= 720)
+		    pmp3->is_hd_video = 1;
+	    }
+	    /* Also inspect children inside sample entry for sinf/DRM */
+	    if(body + 78 < cur + bsize)
+		mp4_walk_container(fp, body + 78, cur + bsize, depth + 1, pmp3, is_drm);
+	} else if(!memcmp(type, "mp4a", 4)) {
+	    unsigned char abuf[28];
+	    if(bsize - hsize >= 26 && fread(abuf, 1, 26, fp) == 26) {
+		unsigned int sr = ((unsigned int)abuf[24] << 8) | abuf[25];
+		if(sr > 0 && !pmp3->samplerate)
+		    pmp3->samplerate = (int)sr;
+	    }
+	    /* Also inspect children inside sample entry for sinf/DRM */
+	    if(body + 28 < cur + bsize)
+		mp4_walk_container(fp, body + 28, cur + bsize, depth + 1, pmp3, is_drm);
+	} else if(!memcmp(type, "trak", 4) || !memcmp(type, "mdia", 4) ||
+		  !memcmp(type, "minf", 4) || !memcmp(type, "stbl", 4) ||
+		  !memcmp(type, "udta", 4)) {
+	    mp4_walk_container(fp, body, cur + bsize, depth + 1, pmp3, is_drm);
+	}
+
+	cur += bsize;
+    }
+}
+
+/*
+ * scan_get_aacfileinfo
+ *
+ * Get audio/video info from MP4/M4A/M4V/MOV containers (64-bit offsets, zero FFmpeg).
+ * Returns -1 for DRM-protected files so they are never served.
+ */
 int scan_get_aacfileinfo(char *file, MP3FILE *pmp3) {
     FILE *infile;
-    long atom_offset;
-    int atom_length;
-    int sample_size;
-    int samples;
-    unsigned int bit_rate;
     off_t file_size;
-    int ms;
-    unsigned char buffer[2];
-    int time = 0;
+    off_t moov_pos, moov_sz = 0, moov_hdr = 0;
+    int is_drm = 0;
 
-    DPRINTF(E_DBG,L_SCAN,"Getting AAC file info\n");
+    DPRINTF(E_DBG,L_SCAN,"Getting MP4/AAC file info for %s\n", file);
 
     if(!(infile=fopen(file,"rb"))) {
 	DPRINTF(E_WARN,L_SCAN,"Could not open %s for reading\n",file);
 	return -1;
     }
 
-    fseek(infile,0,SEEK_END);
-    file_size=ftell(infile);
-    fseek(infile,0,SEEK_SET);
-
-    pmp3->file_size=file_size;
-
-    /* now, hunt for the mvhd atom */
-    atom_offset = aac_drilltoatom(infile, "moov:mvhd", &atom_length);
-    if(atom_offset != -1) {
-        fseek(infile, 4, SEEK_CUR);
-        fread((void *)&time, sizeof(int), 1, infile);
-        time = ntohl(time);
-        pmp3->time_added = mac_to_unix_time(time);
-
-        fread((void *)&time, sizeof(int), 1, infile);
-        time = ntohl(time);
-        pmp3->time_modified = mac_to_unix_time(time);
-	fread((void*)&sample_size,1,sizeof(int),infile);
-	fread((void*)&samples,1,sizeof(int),infile);
-
-	sample_size=ntohl(sample_size);
-	samples=ntohl(samples);
-
-	/* avoid overflowing on large sample_sizes (90000) */
-	ms=1000;
-	while((ms > 9) && (!(sample_size % 10))) {
-	    sample_size /= 10;
-	    ms /= 10;
-	}
-
-	/* DWB: use ms time instead of sec */
-	pmp3->song_length=(int)((samples * ms) / sample_size);
-
-	DPRINTF(E_DBG,L_SCAN,"Song length: %d seconds\n", pmp3->song_length / 1000);
+    if(fseeko(infile, 0, SEEK_END) != 0) {
+	fclose(infile);
+	return -1;
     }
-
+    file_size = ftello(infile);
+    if(file_size < 0) {
+	fclose(infile);
+	return -1;
+    }
+    pmp3->file_size = file_size;
     pmp3->bitrate = 0;
 
-    /* Get the sample rate from the 'mp4a' atom (timescale). This is also
-       found in the 'mdhd' atom which is a bit closer but we need to 
-       navigate to the 'mp4a' atom anyways to get to the 'esds' atom. */
-    atom_offset = aac_drilltoatom(infile, "moov:trak:mdia:minf:stbl:stsd:mp4a", &atom_length);
-    if (atom_offset != -1) {
-	fseek(infile, atom_offset + 32, SEEK_SET);
-
-	/* Timescale here seems to be 2 bytes here (the 2 bytes before it are
-	   "reserved") though the timescale in the 'mdhd' atom is 4. Not sure how
-	   this is dealt with when sample rate goes higher than 64K. */
-	fread(buffer, sizeof(unsigned char), 2, infile);
-
-	pmp3->samplerate = (buffer[0] << 8) | (buffer[1]);
-
-	/* Seek to end of atom. */
-	fseek(infile, 2, SEEK_CUR);
-
-	/* Get the bit rate from the 'esds' atom. We are already positioned
-	   in the parent atom so just scan ahead. */
-	atom_offset = scan_aac_findatom(infile, atom_length - (ftell(infile) - atom_offset), "esds", &atom_length);
-
-	if (atom_offset != -1) {
-	    fseek(infile, atom_offset + 22, SEEK_CUR);
-
-	    fread((void *)&bit_rate, sizeof(unsigned int), 1, infile);
-
-	    pmp3->bitrate = ntohl(bit_rate) / 1000;
-	} else {
-	    DPRINTF(E_DBG,L_SCAN, "Could not find 'esds' atom to determine bit rate.\n");
-	}
-      
-    } else {
-	DPRINTF(E_DBG,L_SCAN, "Could not find 'mp4a' atom to determine sample rate.\n");
-    }
-
-    /* Fallback if we can't find the info in the atoms. */
-    if (pmp3->bitrate == 0) {
-	/* calculate bitrate from song length... Kinda cheesy */
-	DPRINTF(E_DBG,L_SCAN, "Could not find 'esds' atom. Calculating bit rate.\n");
-
-	atom_offset=aac_drilltoatom(infile,"mdat",&atom_length);
-
-	if ((atom_offset != -1) && (pmp3->song_length)) {
-	    pmp3->bitrate = atom_length / ((pmp3->song_length / 1000) * 128);
-	}
-
+    fseeko(infile, 0, SEEK_SET);
+    moov_pos = mp4_find_atom64(infile, file_size, "moov", &moov_sz, &moov_hdr);
+    if(moov_pos != -1) {
+	mp4_walk_container(infile, moov_pos + moov_hdr, moov_pos + moov_sz, 0, pmp3, &is_drm);
     }
 
     fclose(infile);
+
+    if(is_drm) {
+	DPRINTF(E_LOG,L_SCAN,"Skipping DRM-protected MP4/M4V file: %s\n", file);
+	return -1;
+    }
+
+    /* Fallback average bitrate in kbps (64-bit safe) */
+    if(pmp3->bitrate == 0 && pmp3->song_length > 0 && pmp3->file_size > 0) {
+	unsigned long long kbps = ((unsigned long long)pmp3->file_size * 8ULL) / (unsigned long long)pmp3->song_length;
+	pmp3->bitrate = (kbps > 0x7FFFFFFFULL) ? 0x7FFFFFFF : (int)kbps;
+    }
+
+    DPRINTF(E_DBG,L_SCAN,"MP4 info: size=%lld len=%dms has_video=%d codec=0x%08x hd=%d stik=%d br=%d\n",
+	    (long long)pmp3->file_size, pmp3->song_length, pmp3->has_video,
+	    pmp3->video_codec, pmp3->is_hd_video, pmp3->mp4_stik, pmp3->bitrate);
+
     return 0;
 }
 
@@ -1981,5 +2119,19 @@ void make_composite_tags(MP3FILE *song)
 
     /* Ogg used to be set as an item_kind of 4.  Dunno why */
     song->item_kind = 2;
-    song->media_kind = 1;
+    if(song->media_kind == 0) {
+	if(song->has_video) {
+	    if(song->mp4_stik == 6) {
+		song->media_kind = 32;      /* Music Video */
+	    } else if(song->mp4_stik == 10) {
+		song->media_kind = 64;      /* TV Show */
+	    } else if(song->mp4_stik == 14) {
+		song->media_kind = 1024;    /* Home Video */
+	    } else {
+		song->media_kind = 2;       /* Movie (default for untagged video) */
+	    }
+	} else {
+	    song->media_kind = 1;           /* Music */
+	}
+    }
 }
